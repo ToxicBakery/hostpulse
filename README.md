@@ -196,3 +196,7 @@ self-describing, so change the version each time `Report` changes.
 cargo test
 cargo clippy --all-targets
 ```
+
+## License
+
+hostpulse is licensed under the [Apache License, Version 2.0](LICENSE).
