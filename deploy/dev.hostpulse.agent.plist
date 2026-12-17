@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd job for the hostpulse agent (macOS).
+  1. Copy the binary to /usr/local/bin/hostpulse-agent.
+  2. Change WATCHER_HOST below to the watcher host name or IP address.
+  3. Copy this file to /Library/LaunchDaemons/ and run:
+     sudo launchctl bootstrap system /Library/LaunchDaemons/dev.hostpulse.agent.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.hostpulse.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/hostpulse-agent</string>
+    <string>--watcher</string>
+    <string>WATCHER_HOST</string>
+  </array>
+  <key>UserName</key>
+  <string>nobody</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/hostpulse-agent.log</string>
+</dict>
+</plist>

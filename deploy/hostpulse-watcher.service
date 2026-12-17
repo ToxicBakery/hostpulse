@@ -1,0 +1,25 @@
+# systemd unit for the hostpulse watcher (the dashboard host).
+# 1. Copy the binary to /usr/local/bin/hostpulse-watcher.
+# 2. Optional: put HOSTPULSE_HISTORY=5m (or other settings) in /etc/default/hostpulse-watcher.
+# 3. Copy this file to /etc/systemd/system/ and run:
+#    systemctl daemon-reload && systemctl enable --now hostpulse-watcher
+[Unit]
+Description=hostpulse watcher (UDP receiver and live dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=-/etc/default/hostpulse-watcher
+ExecStart=/usr/local/bin/hostpulse-watcher
+Restart=always
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

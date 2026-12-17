@@ -1,0 +1,309 @@
+//! In-memory history of the reports from each host.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+
+use proto::Report;
+use serde::Serialize;
+
+/// The watcher drops a report that has more than this number of CPU threads.
+pub const MAX_THREADS: usize = 1024;
+/// The watcher drops a report that has more than this number of sensors.
+pub const MAX_TEMPS: usize = 64;
+/// The maximum length of a host name, an OS name or a sensor label.
+pub const MAX_TEXT: usize = 128;
+/// The watcher drops reports from new hosts when it knows this number of hosts.
+pub const MAX_HOSTS: usize = 512;
+
+/// One stored sample, in the form that the dashboard gets.
+#[derive(Debug, Clone, Serialize)]
+pub struct Sample {
+    /// The time that the watcher received the report, in Unix milliseconds.
+    pub t: u64,
+    pub seq: u32,
+    pub up: u64,
+    pub cpu: f32,
+    pub threads: Vec<f32>,
+    pub load: [f32; 3],
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub swap_used: u64,
+    pub swap_total: u64,
+    pub temp: Option<f32>,
+    pub temps: Vec<TempOut>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TempOut {
+    pub label: String,
+    pub c: f32,
+}
+
+/// The data about a host that does not change in each sample.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostMeta {
+    pub name: String,
+    pub os: String,
+    pub addr: String,
+    pub cores: u16,
+    pub interval_ms: u32,
+    pub received: u64,
+    pub lost: u64,
+}
+
+#[derive(Debug)]
+struct Host {
+    meta: HostMeta,
+    last_seq: u32,
+    last_seen: u64,
+    samples: VecDeque<Sample>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostSnapshot<'a> {
+    #[serde(flatten)]
+    pub meta: &'a HostMeta,
+    pub samples: &'a VecDeque<Sample>,
+}
+
+/// The result of [`State::insert`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Insert {
+    Accepted,
+    /// The report failed a size check.
+    Invalid,
+    /// The report is older than the last report of the host.
+    OutOfOrder,
+    /// The watcher already knows `MAX_HOSTS` hosts.
+    TooManyHosts,
+}
+
+pub struct State {
+    history_ms: u64,
+    forget_ms: u64,
+    hosts: HashMap<String, Host>,
+}
+
+/// Rounds to one decimal place. This makes the JSON for the dashboard smaller.
+fn r1(v: f32) -> f32 {
+    if v.is_finite() { (v * 10.0).round() / 10.0 } else { 0.0 }
+}
+
+impl State {
+    pub fn new(history_ms: u64, forget_ms: u64) -> Self {
+        Self { history_ms, forget_ms: forget_ms.max(history_ms), hosts: HashMap::new() }
+    }
+
+    pub fn history_ms(&self) -> u64 {
+        self.history_ms
+    }
+
+    /// Adds a report that came from `addr` at time `now` (Unix milliseconds).
+    pub fn insert(&mut self, report: Report, addr: SocketAddr, now: u64) -> Insert {
+        if !valid(&report) {
+            return Insert::Invalid;
+        }
+        if !self.hosts.contains_key(&report.host) && self.hosts.len() >= MAX_HOSTS {
+            return Insert::TooManyHosts;
+        }
+
+        let host = self.hosts.entry(report.host.clone()).or_insert_with(|| Host {
+            meta: HostMeta {
+                name: report.host.clone(),
+                os: String::new(),
+                addr: String::new(),
+                cores: 0,
+                interval_ms: 0,
+                received: 0,
+                lost: 0,
+            },
+            last_seq: 0,
+            last_seen: 0,
+            samples: VecDeque::new(),
+        });
+
+        if host.meta.received > 0 {
+            let expected = host.last_seq.wrapping_add(1);
+            let behind = host.last_seq.wrapping_sub(report.seq);
+            if report.seq != expected && behind < 16 {
+                // A duplicate or a reordered datagram.
+                return Insert::OutOfOrder;
+            }
+            let gap = report.seq.wrapping_sub(expected);
+            if report.seq != expected && gap < 10_000 {
+                host.meta.lost += u64::from(gap);
+            }
+            // A larger jump is an agent restart. Count no loss for it.
+        }
+
+        host.meta.os = report.os;
+        host.meta.addr = addr.to_string();
+        host.meta.cores = report.cpu_cores;
+        host.meta.interval_ms = report.interval_ms;
+        host.meta.received += 1;
+        host.last_seq = report.seq;
+        host.last_seen = now;
+
+        host.samples.push_back(Sample {
+            t: now,
+            seq: report.seq,
+            up: report.uptime_s,
+            cpu: r1(report.cpu_total),
+            threads: report.cpu_threads.into_iter().map(r1).collect(),
+            load: report.load.map(|v| (v * 100.0).round() / 100.0),
+            mem_used: report.mem_used,
+            mem_total: report.mem_total,
+            swap_used: report.swap_used,
+            swap_total: report.swap_total,
+            temp: report.cpu_temp.map(r1),
+            temps: report.temps.into_iter().map(|t| TempOut { label: t.label, c: r1(t.celsius) }).collect(),
+        });
+        let cutoff = now.saturating_sub(self.history_ms);
+        while host.samples.front().is_some_and(|s| s.t < cutoff) {
+            host.samples.pop_front();
+        }
+        Insert::Accepted
+    }
+
+    /// Returns the host data and the newest sample, for the stream to the dashboard.
+    pub fn latest(&self, name: &str) -> Option<(&HostMeta, &Sample)> {
+        let host = self.hosts.get(name)?;
+        Some((&host.meta, host.samples.back()?))
+    }
+
+    /// Removes old samples. Removes the hosts that sent nothing for the
+    /// forget time and returns their names.
+    pub fn prune(&mut self, now: u64) -> Vec<String> {
+        let cutoff = now.saturating_sub(self.history_ms);
+        let forget = now.saturating_sub(self.forget_ms);
+        let mut gone = Vec::new();
+        self.hosts.retain(|name, host| {
+            if host.last_seen < forget {
+                gone.push(name.clone());
+                return false;
+            }
+            // Keep the newest sample, so that the dashboard can show when an
+            // offline host sent its last report.
+            while host.samples.len() > 1 && host.samples.front().is_some_and(|s| s.t < cutoff) {
+                host.samples.pop_front();
+            }
+            true
+        });
+        gone
+    }
+
+    pub fn snapshot(&self) -> Vec<HostSnapshot<'_>> {
+        let mut hosts: Vec<_> = self
+            .hosts
+            .values()
+            .map(|h| HostSnapshot { meta: &h.meta, samples: &h.samples })
+            .collect();
+        hosts.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        hosts
+    }
+}
+
+fn valid(r: &Report) -> bool {
+    !r.host.is_empty()
+        && r.host.len() <= MAX_TEXT
+        && r.os.len() <= MAX_TEXT
+        && r.cpu_threads.len() <= MAX_THREADS
+        && r.temps.len() <= MAX_TEMPS
+        && r.temps.iter().all(|t| t.label.len() <= MAX_TEXT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(host: &str, seq: u32) -> Report {
+        Report {
+            host: host.into(),
+            os: "Linux".into(),
+            seq,
+            interval_ms: 1000,
+            uptime_s: 10,
+            cpu_total: 12.345,
+            cpu_threads: vec![1.26, 99.94],
+            cpu_cores: 1,
+            load: [0.123, 0.0, 0.0],
+            mem_total: 100,
+            mem_used: 50,
+            swap_total: 0,
+            swap_used: 0,
+            cpu_temp: Some(55.55),
+            temps: vec![],
+        }
+    }
+
+    fn addr() -> SocketAddr {
+        "10.0.0.2:5000".parse().unwrap()
+    }
+
+    #[test]
+    fn keeps_only_the_history_window() {
+        let mut s = State::new(60_000, 600_000);
+        for i in 0..100u32 {
+            assert_eq!(s.insert(report("a", i + 1), addr(), u64::from(i) * 1000), Insert::Accepted);
+        }
+        let snap = s.snapshot();
+        assert_eq!(snap.len(), 1);
+        // Samples from t = 39 s to t = 99 s.
+        assert_eq!(snap[0].samples.len(), 61);
+        assert_eq!(snap[0].samples.front().unwrap().t, 39_000);
+    }
+
+    #[test]
+    fn rounds_values() {
+        let mut s = State::new(60_000, 600_000);
+        s.insert(report("a", 1), addr(), 0);
+        let (_, sample) = s.latest("a").unwrap();
+        assert_eq!(sample.cpu, 12.3);
+        assert_eq!(sample.threads, vec![1.3, 99.9]);
+        assert_eq!(sample.temp, Some(55.6));
+        assert_eq!(sample.load[0], 0.12);
+    }
+
+    #[test]
+    fn counts_lost_datagrams_and_drops_old_ones() {
+        let mut s = State::new(60_000, 600_000);
+        s.insert(report("a", 1), addr(), 0);
+        assert_eq!(s.insert(report("a", 5), addr(), 1000), Insert::Accepted);
+        assert_eq!(s.insert(report("a", 4), addr(), 1001), Insert::OutOfOrder);
+        assert_eq!(s.insert(report("a", 5), addr(), 1002), Insert::OutOfOrder);
+        let (meta, _) = s.latest("a").unwrap();
+        assert_eq!(meta.lost, 3);
+        assert_eq!(meta.received, 2);
+        // An agent restart starts the sequence again at 1.
+        assert_eq!(s.insert(report("a", 1_000_000), addr(), 2000), Insert::Accepted);
+        assert_eq!(s.insert(report("a", 1), addr(), 3000), Insert::Accepted);
+        assert_eq!(s.latest("a").unwrap().0.lost, 3);
+    }
+
+    #[test]
+    fn forgets_silent_hosts_and_keeps_last_sample() {
+        let mut s = State::new(60_000, 120_000);
+        s.insert(report("a", 1), addr(), 0);
+        s.insert(report("b", 1), addr(), 100_000);
+        assert!(s.prune(100_000).is_empty());
+        // "a" is offline: the samples are old, but the newest stays.
+        assert_eq!(s.latest("a").unwrap().1.t, 0);
+        assert_eq!(s.prune(130_000), vec!["a".to_string()]);
+        assert!(s.latest("a").is_none());
+        assert!(s.latest("b").is_some());
+    }
+
+    #[test]
+    fn rejects_invalid_reports_and_too_many_hosts() {
+        let mut s = State::new(60_000, 600_000);
+        let mut r = report("a", 1);
+        r.cpu_threads = vec![0.0; MAX_THREADS + 1];
+        assert_eq!(s.insert(r, addr(), 0), Insert::Invalid);
+        assert_eq!(s.insert(report("", 1), addr(), 0), Insert::Invalid);
+        for i in 0..MAX_HOSTS {
+            assert_eq!(s.insert(report(&format!("h{i}"), 1), addr(), 0), Insert::Accepted);
+        }
+        assert_eq!(s.insert(report("extra", 1), addr(), 0), Insert::TooManyHosts);
+        assert_eq!(s.insert(report("h0", 2), addr(), 1), Insert::Accepted);
+    }
+}

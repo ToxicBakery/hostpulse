@@ -1,0 +1,13 @@
+[package]
+name = "agent"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+proto = { version = "0.1.0", path = "../proto" }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "component"] }
+
+[[bin]]
+name = "hostpulse-agent"
+path = "src/main.rs"

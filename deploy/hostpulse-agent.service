@@ -1,0 +1,27 @@
+# systemd unit for the hostpulse agent (Linux).
+# 1. Copy the binary to /usr/local/bin/hostpulse-agent.
+# 2. Put HOSTPULSE_WATCHER=<watcher host> in /etc/default/hostpulse-agent.
+# 3. Copy this file to /etc/systemd/system/ and run:
+#    systemctl daemon-reload && systemctl enable --now hostpulse-agent
+[Unit]
+Description=hostpulse agent (UDP host metrics)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/default/hostpulse-agent
+ExecStart=/usr/local/bin/hostpulse-agent
+Restart=always
+RestartSec=5
+Nice=10
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

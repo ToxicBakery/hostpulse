@@ -1,0 +1,163 @@
+//! Wire format for the UDP reports that agents send to the watcher.
+//!
+//! A datagram is `MAGIC` (4 bytes), then `VERSION` (1 byte), then a
+//! postcard-encoded [`Report`]. The watcher drops datagrams with a different
+//! magic or version. Postcard is not self-describing, so change `VERSION`
+//! each time the layout of [`Report`] changes.
+
+use serde::{Deserialize, Serialize};
+
+/// The first four bytes of each datagram.
+pub const MAGIC: [u8; 4] = *b"HPLS";
+/// The wire format version.
+pub const VERSION: u8 = 1;
+/// The default UDP port of the watcher.
+pub const DEFAULT_UDP_PORT: u16 = 47_531;
+/// The largest datagram that the watcher accepts.
+pub const MAX_DATAGRAM: usize = 16 * 1024;
+
+const HEADER_LEN: usize = MAGIC.len() + 1;
+
+/// One temperature sensor value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Temp {
+    pub label: String,
+    /// Degrees Celsius.
+    pub celsius: f32,
+}
+
+/// One snapshot of a host. An agent sends one report at each interval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    /// The host name, or the name given with `--name`.
+    pub host: String,
+    /// The operating system and its version, for example "macOS 15.2".
+    pub os: String,
+    /// Increments by one for each report. Lets the watcher find lost datagrams.
+    pub seq: u32,
+    /// The send interval of the agent, in milliseconds.
+    pub interval_ms: u32,
+    /// Seconds since the host started.
+    pub uptime_s: u64,
+    /// The usage of all CPUs together, 0 to 100.
+    pub cpu_total: f32,
+    /// The usage of each logical CPU (hardware thread), 0 to 100.
+    pub cpu_threads: Vec<f32>,
+    /// The number of physical cores, 0 if not known.
+    pub cpu_cores: u16,
+    /// The 1, 5 and 15 minute load averages.
+    pub load: [f32; 3],
+    pub mem_total: u64,
+    pub mem_used: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    /// The highest CPU temperature in Celsius, if the host has a CPU sensor.
+    pub cpu_temp: Option<f32>,
+    /// The CPU temperature sensors.
+    pub temps: Vec<Temp>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    TooShort,
+    BadMagic,
+    BadVersion(u8),
+    Body(postcard::Error),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeError::TooShort => f.write_str("datagram too short"),
+            DecodeError::BadMagic => f.write_str("bad magic"),
+            DecodeError::BadVersion(v) => write!(f, "unsupported version {v}"),
+            DecodeError::Body(e) => write!(f, "bad body: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Encodes a report into `buf` and returns the datagram bytes.
+pub fn encode<'a>(report: &Report, buf: &'a mut Vec<u8>) -> Result<&'a [u8], postcard::Error> {
+    buf.clear();
+    buf.extend_from_slice(&MAGIC);
+    buf.push(VERSION);
+    let taken = std::mem::take(buf);
+    *buf = postcard::to_extend(report, taken)?;
+    Ok(buf.as_slice())
+}
+
+/// Decodes one datagram.
+pub fn decode(datagram: &[u8]) -> Result<Report, DecodeError> {
+    if datagram.len() < HEADER_LEN {
+        return Err(DecodeError::TooShort);
+    }
+    if datagram[..MAGIC.len()] != MAGIC {
+        return Err(DecodeError::BadMagic);
+    }
+    let version = datagram[MAGIC.len()];
+    if version != VERSION {
+        return Err(DecodeError::BadVersion(version));
+    }
+    postcard::from_bytes(&datagram[HEADER_LEN..]).map_err(DecodeError::Body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Report {
+        Report {
+            host: "box-01".into(),
+            os: "Linux 6.8".into(),
+            seq: 42,
+            interval_ms: 1000,
+            uptime_s: 3600,
+            cpu_total: 12.5,
+            cpu_threads: (0..128).map(|i| i as f32 / 2.0).collect(),
+            cpu_cores: 64,
+            load: [1.0, 0.5, 0.25],
+            mem_total: 64 << 30,
+            mem_used: 20 << 30,
+            swap_total: 8 << 30,
+            swap_used: 1 << 20,
+            cpu_temp: Some(61.5),
+            temps: vec![Temp { label: "k10temp Tctl".into(), celsius: 61.5 }],
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let report = sample();
+        let mut buf = Vec::new();
+        let bytes = encode(&report, &mut buf).unwrap().to_vec();
+        assert_eq!(decode(&bytes).unwrap(), report);
+    }
+
+    #[test]
+    fn buffer_is_reused() {
+        let mut buf = Vec::new();
+        let first = encode(&sample(), &mut buf).unwrap().to_vec();
+        let second = encode(&sample(), &mut buf).unwrap().to_vec();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn datagram_with_128_threads_fits_one_packet() {
+        let mut buf = Vec::new();
+        let len = encode(&sample(), &mut buf).unwrap().len();
+        assert!(len < 1200, "datagram is {len} bytes");
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert_eq!(decode(b"HPL"), Err(DecodeError::TooShort));
+        assert_eq!(decode(b"XXXX\x01abc"), Err(DecodeError::BadMagic));
+        assert_eq!(decode(b"HPLS\x09abc"), Err(DecodeError::BadVersion(9)));
+        assert!(matches!(decode(b"HPLS\x01\xff"), Err(DecodeError::Body(_))));
+        let mut buf = Vec::new();
+        let bytes = encode(&sample(), &mut buf).unwrap().to_vec();
+        assert!(decode(&bytes[..bytes.len() - 3]).is_err());
+    }
+}
