@@ -1,0 +1,22 @@
+{
+  "box": "worker-01",
+  "mode": "shared",
+  "class": "worker",
+  "tags": ["gpu"],
+  "slots": [
+    {
+      "id": 1,
+      "state": "busy",
+      "job": "q637",
+      "agent": "agent-1",
+      "label": "build",
+      "since": "13:56",
+      "ends": "22:56"
+    },
+    {
+      "id": 2,
+      "state": "free"
+    }
+  ],
+  "queued": 0
+}

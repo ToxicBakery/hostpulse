@@ -89,6 +89,22 @@ canvas { display: block; width: 100%; }
 .disk-head { display: flex; align-items: baseline; gap: 10px; font-size: 12px; }
 .disk-mount { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .disk-info { margin-left: auto; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.plugins { display: flex; flex-direction: column; gap: 10px; }
+.plugin-section { border-top: 1px solid var(--border); padding-top: 10px; }
+.hp-list { display: flex; flex-direction: column; gap: 4px; }
+.hp-row { display: flex; align-items: center; gap: 8px; font-size: 12px; min-width: 0; }
+.hp-kv { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.hp-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+.hp-badge {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+  font-size: 11px; font-weight: 500; line-height: 1.5; white-space: nowrap;
+  background: var(--grid); color: var(--text-primary);
+}
+.hp-badge.hp-good { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good); }
+.hp-badge.hp-warning { background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--warning); }
+.hp-badge.hp-critical { background: color-mix(in srgb, var(--critical) 18%, transparent); color: var(--critical); }
+.hp-badge.hp-accent { background: color-mix(in srgb, var(--series-1) 18%, transparent); color: var(--series-1); }
+.hp-badge.hp-muted { background: var(--grid); color: var(--text-secondary); }
 #tip {
   position: fixed; pointer-events: none; z-index: 10; display: none;
   background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border);
@@ -185,6 +201,152 @@ function showTip(x, y, rows) {
 }
 function hideTip() { tip.style.display = "none"; }
 
+// ---- plugins -----------------------------------------------------------------
+const pluginRegistry = new Map(); // tag -> { tag, title, order, render, destroy }
+
+function registerPlugin(tag, def) {
+  if (typeof tag !== "string" || !tag || !def || typeof def.render !== "function") {
+    console.error("hostpulse: invalid plugin registration", tag, def);
+    return;
+  }
+  pluginRegistry.set(tag, {
+    tag,
+    title: typeof def.title === "string" ? def.title : null,
+    order: typeof def.order === "number" && Number.isFinite(def.order) ? def.order : 0,
+    render: def.render,
+    destroy: typeof def.destroy === "function" ? def.destroy : null,
+  });
+  for (const h of hosts.values()) h.dirty = true;
+}
+
+window.hostpulse = Object.freeze({ version: 1, registerPlugin });
+
+async function loadPlugins() {
+  let list;
+  try {
+    const res = await fetch("/api/plugins", { cache: "no-cache" });
+    if (!res.ok) return;
+    list = await res.json();
+  } catch (e) {
+    console.error("hostpulse: cannot load plugin list", e);
+    return;
+  }
+  for (const href of list.styles || []) {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = href;
+    document.head.append(link);
+  }
+  const loads = (list.scripts || []).map(async (src) => {
+    const mod = await import(src);
+    const def = mod && mod.default && typeof mod.default === "object" ? mod.default : mod;
+    if (def && typeof def.tag === "string" && typeof def.render === "function") {
+      registerPlugin(def.tag, def);
+    }
+  });
+  const settled = await Promise.allSettled(loads);
+  for (const r of settled) {
+    if (r.status === "rejected") console.error("hostpulse: plugin load failed", r.reason);
+  }
+}
+
+function makeBadge(text, tone) {
+  const valid = tone === "good" || tone === "warning" || tone === "critical" || tone === "accent" || tone === "muted";
+  return el("span", "hp-badge hp-" + (valid ? tone : "muted"), text);
+}
+
+function makeMeter(percent, tone) {
+  const meter = el("div", "meter");
+  const fill = el("i");
+  const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+  fill.style.width = clamped + "%";
+  if (tone === "good") fill.style.background = colors.good;
+  else if (tone === "warning") fill.style.background = colors.warning;
+  else if (tone === "critical") fill.style.background = colors.critical;
+  else fill.style.background = colors.cpu;
+  meter.append(fill);
+  return meter;
+}
+
+function makeKv(label, value) {
+  const row = el("div", "hp-kv");
+  row.append(el("span", "muted", label));
+  if (value instanceof Node) row.append(value);
+  else row.append(el("span", null, value == null ? "" : String(value)));
+  return row;
+}
+
+const pluginUi = Object.freeze({ el, badge: makeBadge, meter: makeMeter, kv: makeKv, showTip, hideTip });
+const pluginFmt = Object.freeze({ bytes, pct, fmtPct, uptime, ago });
+
+function destroyPluginView(view, h) {
+  if (view.plugin && view.plugin.destroy) {
+    try {
+      view.plugin.destroy(view.content, { host: h.name, state: view.state });
+    } catch (e) {
+      console.error(`hostpulse: plugin "${view.plugin.tag}" destroy failed`, e);
+    }
+  }
+  view.section.remove();
+}
+
+function destroyHostPlugins(h) {
+  for (const view of h.pluginViews.values()) destroyPluginView(view, h);
+  h.pluginViews.clear();
+}
+
+function renderPlugins(h, last, offline, now) {
+  const box = h.el.pluginBox;
+  const active = [];
+  for (const [tag, data] of Object.entries(h.plugins || {})) {
+    const plugin = pluginRegistry.get(tag);
+    if (plugin) active.push([tag, data, plugin]);
+  }
+  active.sort((a, b) => (a[2].order - b[2].order) || a[0].localeCompare(b[0]));
+
+  const activeTags = new Set(active.map(([tag]) => tag));
+  for (const [tag, view] of [...h.pluginViews.entries()]) {
+    const current = pluginRegistry.get(tag);
+    if (!activeTags.has(tag) || view.plugin !== current) {
+      destroyPluginView(view, h);
+      h.pluginViews.delete(tag);
+    }
+  }
+
+  box.hidden = active.length === 0;
+  if (active.length === 0) return;
+
+  const sections = [];
+  for (const [tag, data, plugin] of active) {
+    let view = h.pluginViews.get(tag);
+    if (!view) {
+      const section = el("div", "plugin-section");
+      section.dataset.plugin = tag;
+      if (plugin.title) section.append(el("div", "section-title", plugin.title));
+      const content = el("div", "plugin-content");
+      section.append(content);
+      view = { section, content, state: {}, plugin };
+      h.pluginViews.set(tag, view);
+    }
+    const ctx = {
+      host: h.name, meta: h.meta, sample: last, samples: h.samples,
+      offline, now, colors, state: view.state, ui: pluginUi, fmt: pluginFmt,
+    };
+    try {
+      plugin.render(view.content, data, ctx);
+    } catch (e) {
+      console.error(`hostpulse: plugin "${tag}" render failed`, e);
+    }
+    sections.push(view.section);
+  }
+
+  let sameOrder = box.children.length === sections.length;
+  for (let i = 0; sameOrder && i < sections.length; i++) {
+    if (box.children[i] !== sections[i]) sameOrder = false;
+  }
+  if (!sameOrder) box.replaceChildren(...sections);
+}
+
 // ---- host cards -----------------------------------------------------------------
 function makeStat(label) {
   const s = el("div", "stat");
@@ -241,12 +403,16 @@ function createHost(name) {
   const diskList = el("div", "disks");
   diskBox.append(diskTitle, diskList);
 
-  body.append(stats, usage, tempBox, thr, diskBox);
+  const pluginBox = el("div", "plugins");
+  pluginBox.hidden = true;
+
+  body.append(stats, usage, tempBox, thr, diskBox, pluginBox);
   card.append(head, body);
 
   const h = {
-    name, meta: null, samples: [], dirty: true, hover: { usage: null, temp: null },
-    el: { card, sub, sdot, stext, st, legend, usageChart, tempBox, tempChart, thrTitle, thrGrid, diskBox, diskList },
+    name, meta: null, samples: [], plugins: {}, pluginViews: new Map(),
+    dirty: true, lastOffline: false, hover: { usage: null, temp: null },
+    el: { card, sub, sdot, stext, st, legend, usageChart, tempBox, tempChart, thrTitle, thrGrid, diskBox, diskList, pluginBox },
   };
   bindChartHover(h, usageChart, "usage");
   bindChartHover(h, tempChart, "temp");
@@ -277,6 +443,10 @@ function renderHost(h, now) {
   if (!last || !m) return;
   const age = now - last.t;
   const offline = isOffline(h, last, now);
+  if (offline !== h.lastOffline) {
+    h.lastOffline = offline;
+    h.dirty = true;
+  }
   e.card.classList.toggle("offline", offline);
   e.sdot.style.background = offline ? colors.critical : colors.good;
   e.stext.textContent = offline ? `Offline · last report ${ago(age)} ago` : "Live";
@@ -355,6 +525,8 @@ function renderHost(h, now) {
       return row;
     }));
   }
+
+  renderPlugins(h, last, offline, now);
 }
 
 // ---- line charts ------------------------------------------------------------------
@@ -516,19 +688,27 @@ function onMessage(msg) {
     historyMs = msg.history_ms;
     clockOffset = msg.now - Date.now();
     const names = new Set(msg.hosts.map((x) => x.name));
-    for (const name of [...hosts.keys()]) if (!names.has(name)) hosts.delete(name);
+    for (const name of [...hosts.keys()]) {
+      if (!names.has(name)) {
+        destroyHostPlugins(hosts.get(name));
+        hosts.delete(name);
+      }
+    }
     for (const x of msg.hosts) {
-      const { samples, ...meta } = x;
+      const { samples, plugins, ...meta } = x;
       const h = upsert(meta);
-      h.samples = samples; h.dirty = true;
+      h.samples = samples; h.plugins = plugins || {}; h.dirty = true;
     }
     placeCards();
   } else if (msg.type === "sample") {
     const h = upsert(msg.host);
     h.samples.push(msg.sample);
+    h.plugins = msg.plugins || {};
     prune(h, msg.sample.t);
     h.dirty = true;
   } else if (msg.type === "forget") {
+    const old = hosts.get(msg.host);
+    if (old) destroyHostPlugins(old);
     hosts.delete(msg.host);
     placeCards();
   }
@@ -566,6 +746,7 @@ function frame() {
 }
 
 setConn(false, "Connecting");
+loadPlugins();
 connect();
 setInterval(frame, 250);
 </script>

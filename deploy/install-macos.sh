@@ -17,6 +17,11 @@ WATCHER=""
 NAME=""
 INTERVAL_MS=""
 ALL_TEMPS=0
+DISK_ARGS=""
+PLUGIN_DIR=""
+PLUGIN_DATA_DIR=""
+PLUGIN_INTERVAL_MS=""
+PLUGIN_TIMEOUT_MS=""
 BINARY=""
 DRY_RUN=0
 ROOT=""
@@ -32,6 +37,11 @@ Options:
   --name NAME            Set the host name on the dashboard.
   --interval-ms N        Set the send interval in milliseconds (minimum 250).
   --all-temps            Send all temperature sensors.
+  --disk MOUNT[:LABEL]   Track this disk mount point (repeat for more disks).
+  --plugin-dir DIR       Set the directory of executable plugins.
+  --plugin-data-dir DIR  Set the directory of drop-in JSON data files.
+  --plugin-interval-ms N Set the executable plugin interval in ms (minimum 250).
+  --plugin-timeout-ms N  Set the executable plugin timeout in ms (minimum 100).
   --binary PATH          Use this binary instead of target/release/hostpulse-agent.
   --uninstall            Stop and remove the daemon and its files.
   --dry-run              Print each action. Make no changes.
@@ -131,15 +141,37 @@ check_value() {
     esac
 }
 
-check_interval() {
+check_disk() {
     local val=$1
+    check_value "--disk" "$val"
     case "$val" in
-        "" | *[!0-9]*)
-            die_usage "--interval-ms: the value must be an integer of 250 or more"
+        *,*)
+            die_usage "--disk: the value must not contain a comma; repeat --disk for more disks"
+            ;;
+        /*)
+            ;;
+        *)
+            die_usage "--disk: the mount path must start with /"
             ;;
     esac
-    if (( ${#val} > 9 )) || (( 10#$val < 250 )); then
-        die_usage "--interval-ms: the value must be an integer of 250 or more"
+    case "$val" in
+        *:)
+            die_usage "--disk: the label after : must not be empty"
+            ;;
+    esac
+}
+
+check_min_ms() {
+    local opt=$1
+    local val=$2
+    local min=$3
+    case "$val" in
+        "" | *[!0-9]*)
+            die_usage "${opt}: the value must be an integer of ${min} or more"
+            ;;
+    esac
+    if (( ${#val} > 9 )) || (( 10#$val < min )); then
+        die_usage "${opt}: the value must be an integer of ${min} or more"
     fi
 }
 
@@ -167,13 +199,53 @@ parse_args() {
                 if (( $# < 2 )) || [[ "$2" == -* ]]; then
                     die_usage "option $1 needs a value"
                 fi
-                check_interval "$2"
+                check_min_ms "$1" "$2" 250
                 INTERVAL_MS=$2
                 shift 2
                 ;;
             --all-temps)
                 ALL_TEMPS=1
                 shift
+                ;;
+            --disk)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_disk "$2"
+                DISK_ARGS="${DISK_ARGS}$(printf '\n    <string>--disk</string>\n    <string>%s</string>' "$2")"
+                shift 2
+                ;;
+            --plugin-dir)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_value "$1" "$2"
+                PLUGIN_DIR=$2
+                shift 2
+                ;;
+            --plugin-data-dir)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_value "$1" "$2"
+                PLUGIN_DATA_DIR=$2
+                shift 2
+                ;;
+            --plugin-interval-ms)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_min_ms "$1" "$2" 250
+                PLUGIN_INTERVAL_MS=$2
+                shift 2
+                ;;
+            --plugin-timeout-ms)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_min_ms "$1" "$2" 100
+                PLUGIN_TIMEOUT_MS=$2
+                shift 2
                 ;;
             --binary)
                 if (( $# < 2 )) || [[ "$2" == -* ]] || [[ -z "$2" ]]; then
@@ -233,6 +305,21 @@ parse_args() {
         if (( ALL_TEMPS )); then
             die_usage "--uninstall does not take --all-temps"
         fi
+        if [[ -n "$DISK_ARGS" ]]; then
+            die_usage "--uninstall does not take --disk"
+        fi
+        if [[ -n "$PLUGIN_DIR" ]]; then
+            die_usage "--uninstall does not take --plugin-dir"
+        fi
+        if [[ -n "$PLUGIN_DATA_DIR" ]]; then
+            die_usage "--uninstall does not take --plugin-data-dir"
+        fi
+        if [[ -n "$PLUGIN_INTERVAL_MS" ]]; then
+            die_usage "--uninstall does not take --plugin-interval-ms"
+        fi
+        if [[ -n "$PLUGIN_TIMEOUT_MS" ]]; then
+            die_usage "--uninstall does not take --plugin-timeout-ms"
+        fi
         if [[ -n "$BINARY" ]]; then
             die_usage "--uninstall does not take --binary"
         fi
@@ -273,6 +360,21 @@ plist_text() {
     fi
     if (( ALL_TEMPS )); then
         extra_args="${extra_args}${nl}    <string>--all-temps</string>"
+    fi
+    if [[ -n "$DISK_ARGS" ]]; then
+        extra_args="${extra_args}${DISK_ARGS}"
+    fi
+    if [[ -n "$PLUGIN_DIR" ]]; then
+        extra_args="${extra_args}${nl}    <string>--plugin-dir</string>${nl}    <string>${PLUGIN_DIR}</string>"
+    fi
+    if [[ -n "$PLUGIN_DATA_DIR" ]]; then
+        extra_args="${extra_args}${nl}    <string>--plugin-data-dir</string>${nl}    <string>${PLUGIN_DATA_DIR}</string>"
+    fi
+    if [[ -n "$PLUGIN_INTERVAL_MS" ]]; then
+        extra_args="${extra_args}${nl}    <string>--plugin-interval-ms</string>${nl}    <string>${PLUGIN_INTERVAL_MS}</string>"
+    fi
+    if [[ -n "$PLUGIN_TIMEOUT_MS" ]]; then
+        extra_args="${extra_args}${nl}    <string>--plugin-timeout-ms</string>${nl}    <string>${PLUGIN_TIMEOUT_MS}</string>"
     fi
     cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

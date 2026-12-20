@@ -10,11 +10,17 @@ use serde::{Deserialize, Serialize};
 /// The first four bytes of each datagram.
 pub const MAGIC: [u8; 4] = *b"HPLS";
 /// The wire format version.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// The default UDP port of the watcher.
 pub const DEFAULT_UDP_PORT: u16 = 47_531;
 /// The largest datagram that the watcher accepts.
 pub const MAX_DATAGRAM: usize = 16 * 1024;
+/// The maximum number of plugin payloads in one report.
+pub const MAX_PLUGINS: usize = 16;
+/// The maximum byte length of a plugin tag.
+pub const MAX_PLUGIN_TAG_LEN: usize = 64;
+/// The maximum byte length of one plugin JSON payload.
+pub const MAX_PLUGIN_PAYLOAD_LEN: usize = 4096;
 
 const HEADER_LEN: usize = MAGIC.len() + 1;
 
@@ -35,6 +41,30 @@ pub struct Disk {
     pub total: u64,
     /// The used space in bytes.
     pub used: u64,
+}
+
+/// Extra data from one client plugin, identified by a tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginData {
+    /// The plugin tag that selects a watcher renderer, for example "box-locks".
+    pub tag: String,
+    /// The compact UTF-8 JSON payload from the plugin.
+    pub payload: String,
+}
+
+/// Returns true when `tag` is a valid plugin tag.
+///
+/// A valid tag has 1 to `MAX_PLUGIN_TAG_LEN` ASCII bytes. The first byte must
+/// be a letter or a digit. The other bytes must be letters, digits, `-`, or `_`.
+pub fn is_valid_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_PLUGIN_TAG_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// One snapshot of a host. An agent sends one report at each interval.
@@ -68,6 +98,8 @@ pub struct Report {
     pub temps: Vec<Temp>,
     /// The mounted local filesystems.
     pub disks: Vec<Disk>,
+    /// The tagged JSON payloads from client plugins.
+    pub plugins: Vec<PluginData>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -141,6 +173,10 @@ mod tests {
                 Disk { mount: "/".into(), total: 500 << 30, used: 200 << 30 },
                 Disk { mount: "/home".into(), total: 2000 << 30, used: 900 << 30 },
             ],
+            plugins: vec![PluginData {
+                tag: "box-locks".into(),
+                payload: r#"{"mode":"shared","slots":4}"#.into(),
+            }],
         }
     }
 
@@ -170,12 +206,23 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         assert_eq!(decode(b"HPL"), Err(DecodeError::TooShort));
-        assert_eq!(decode(b"XXXX\x02abc"), Err(DecodeError::BadMagic));
-        assert_eq!(decode(b"HPLS\x01abc"), Err(DecodeError::BadVersion(1)));
+        assert_eq!(decode(b"XXXX\x03abc"), Err(DecodeError::BadMagic));
+        assert_eq!(decode(b"HPLS\x02abc"), Err(DecodeError::BadVersion(2)));
         assert_eq!(decode(b"HPLS\x09abc"), Err(DecodeError::BadVersion(9)));
-        assert!(matches!(decode(b"HPLS\x02\xff"), Err(DecodeError::Body(_))));
+        assert!(matches!(decode(b"HPLS\x03\xff"), Err(DecodeError::Body(_))));
         let mut buf = Vec::new();
         let bytes = encode(&sample(), &mut buf).unwrap().to_vec();
         assert!(decode(&bytes[..bytes.len() - 3]).is_err());
+    }
+
+    #[test]
+    fn validates_plugin_tags() {
+        for ok in ["a", "box-locks", "box_locks", "GPU0", "my-plugin_2"] {
+            assert!(is_valid_tag(ok), "{ok}");
+        }
+        let too_long = "a".repeat(MAX_PLUGIN_TAG_LEN + 1);
+        for bad in ["", "-bad", "_bad", "bad.tag", "bad/tag", "bad tag", "../x", &too_long] {
+            assert!(!is_valid_tag(bad), "{bad}");
+        }
     }
 }

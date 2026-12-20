@@ -19,6 +19,12 @@ WATCHER=""
 NAME=""
 INTERVAL_MS=""
 ALL_TEMPS=0
+DISKS=""
+GROUP=""
+PLUGIN_DIR=""
+PLUGIN_DATA_DIR=""
+PLUGIN_INTERVAL_MS=""
+PLUGIN_TIMEOUT_MS=""
 UDP=""
 HTTP=""
 HISTORY=""
@@ -46,12 +52,19 @@ Agent options (--role agent):
   --name NAME            Set the host name on the dashboard.
   --interval-ms N        Set the send interval in milliseconds (minimum 250).
   --all-temps            Send all temperature sensors.
+  --disk MOUNT[:LABEL]   Track this disk mount point (repeat for more disks).
+  --group GROUP          Add this supplementary group to the agent service.
+  --plugin-dir DIR       Set the directory of executable plugins.
+  --plugin-data-dir DIR  Set the directory of drop-in JSON data files.
+  --plugin-interval-ms N Set the executable plugin interval in ms (minimum 250).
+  --plugin-timeout-ms N  Set the executable plugin timeout in ms (minimum 100).
 
 Watcher options (--role watcher):
   --udp ADDR             Set the UDP address for reports.
   --http ADDR            Set the HTTP address for the dashboard.
   --history DUR          Set the time to keep history in memory.
   --forget-after DUR     Set the time to remove an offline host.
+  --plugin-dir DIR       Set the directory of dashboard plugin files.
 
 Examples:
   sudo deploy/install-linux.sh --watcher dash.example.net --name web1
@@ -148,10 +161,30 @@ check_value() {
     esac
 }
 
-check_interval() {
+check_disk() {
     local val=$1
-    if [[ ! "$val" =~ ^[0-9]{1,9}$ ]] || (( 10#$val < 250 )); then
-        die_usage "--interval-ms: the value must be an integer of 250 or more"
+    check_value "--disk" "$val"
+    case "$val" in
+        *,*)
+            die_usage "--disk: the value must not contain a comma; repeat --disk for more disks"
+            ;;
+        /*)
+            ;;
+        *)
+            die_usage "--disk: the mount path must start with /"
+            ;;
+    esac
+    if [[ "$val" == *: ]]; then
+        die_usage "--disk: the label after : must not be empty"
+    fi
+}
+
+check_min_ms() {
+    local opt=$1
+    local val=$2
+    local min=$3
+    if [[ ! "$val" =~ ^[0-9]{1,9}$ ]] || (( 10#$val < min )); then
+        die_usage "${opt}: the value must be an integer of ${min} or more"
     fi
 }
 
@@ -189,13 +222,65 @@ parse_args() {
                 if (( $# < 2 )) || [[ "$2" == -* ]]; then
                     die_usage "option $1 needs a value"
                 fi
-                check_interval "$2"
+                check_min_ms "$1" "$2" 250
                 INTERVAL_MS=$2
                 shift 2
                 ;;
             --all-temps)
                 ALL_TEMPS=1
                 shift
+                ;;
+            --disk)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_disk "$2"
+                if [[ -n "$DISKS" ]]; then
+                    DISKS="${DISKS},$2"
+                else
+                    DISKS=$2
+                fi
+                shift 2
+                ;;
+            --group)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_value "$1" "$2"
+                GROUP=$2
+                shift 2
+                ;;
+            --plugin-dir)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_value "$1" "$2"
+                PLUGIN_DIR=$2
+                shift 2
+                ;;
+            --plugin-data-dir)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_value "$1" "$2"
+                PLUGIN_DATA_DIR=$2
+                shift 2
+                ;;
+            --plugin-interval-ms)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_min_ms "$1" "$2" 250
+                PLUGIN_INTERVAL_MS=$2
+                shift 2
+                ;;
+            --plugin-timeout-ms)
+                if (( $# < 2 )) || [[ "$2" == -* ]]; then
+                    die_usage "option $1 needs a value"
+                fi
+                check_min_ms "$1" "$2" 100
+                PLUGIN_TIMEOUT_MS=$2
+                shift 2
                 ;;
             --udp)
                 if (( $# < 2 )) || [[ "$2" == -* ]]; then
@@ -289,6 +374,24 @@ parse_args() {
         if (( ALL_TEMPS )); then
             die_usage "--uninstall does not take --all-temps"
         fi
+        if [[ -n "$DISKS" ]]; then
+            die_usage "--uninstall does not take --disk"
+        fi
+        if [[ -n "$GROUP" ]]; then
+            die_usage "--uninstall does not take --group"
+        fi
+        if [[ -n "$PLUGIN_DIR" ]]; then
+            die_usage "--uninstall does not take --plugin-dir"
+        fi
+        if [[ -n "$PLUGIN_DATA_DIR" ]]; then
+            die_usage "--uninstall does not take --plugin-data-dir"
+        fi
+        if [[ -n "$PLUGIN_INTERVAL_MS" ]]; then
+            die_usage "--uninstall does not take --plugin-interval-ms"
+        fi
+        if [[ -n "$PLUGIN_TIMEOUT_MS" ]]; then
+            die_usage "--uninstall does not take --plugin-timeout-ms"
+        fi
         if [[ -n "$BINARY" ]]; then
             die_usage "--uninstall does not take --binary"
         fi
@@ -319,6 +422,21 @@ parse_args() {
         fi
         if (( ALL_TEMPS )); then
             die_usage "--all-temps is for the agent role"
+        fi
+        if [[ -n "$DISKS" ]]; then
+            die_usage "--disk is for the agent role"
+        fi
+        if [[ -n "$GROUP" ]]; then
+            die_usage "--group is for the agent role"
+        fi
+        if [[ -n "$PLUGIN_DATA_DIR" ]]; then
+            die_usage "--plugin-data-dir is for the agent role"
+        fi
+        if [[ -n "$PLUGIN_INTERVAL_MS" ]]; then
+            die_usage "--plugin-interval-ms is for the agent role"
+        fi
+        if [[ -n "$PLUGIN_TIMEOUT_MS" ]]; then
+            die_usage "--plugin-timeout-ms is for the agent role"
         fi
     else
         if [[ -n "$UDP" ]]; then
@@ -391,6 +509,21 @@ do_install() {
             if (( ALL_TEMPS )); then
                 printf 'HOSTPULSE_ALL_TEMPS=true\n'
             fi
+            if [[ -n "$DISKS" ]]; then
+                printf 'HOSTPULSE_DISKS=%s\n' "$DISKS"
+            fi
+            if [[ -n "$PLUGIN_DIR" ]]; then
+                printf 'HOSTPULSE_PLUGIN_DIR=%s\n' "$PLUGIN_DIR"
+            fi
+            if [[ -n "$PLUGIN_DATA_DIR" ]]; then
+                printf 'HOSTPULSE_PLUGIN_DATA_DIR=%s\n' "$PLUGIN_DATA_DIR"
+            fi
+            if [[ -n "$PLUGIN_INTERVAL_MS" ]]; then
+                printf 'HOSTPULSE_PLUGIN_INTERVAL_MS=%s\n' "$PLUGIN_INTERVAL_MS"
+            fi
+            if [[ -n "$PLUGIN_TIMEOUT_MS" ]]; then
+                printf 'HOSTPULSE_PLUGIN_TIMEOUT_MS=%s\n' "$PLUGIN_TIMEOUT_MS"
+            fi
         else
             if [[ -n "$UDP" ]]; then
                 printf 'HOSTPULSE_UDP=%s\n' "$UDP"
@@ -404,8 +537,27 @@ do_install() {
             if [[ -n "$FORGET_AFTER" ]]; then
                 printf 'HOSTPULSE_FORGET_AFTER=%s\n' "$FORGET_AFTER"
             fi
+            if [[ -n "$PLUGIN_DIR" ]]; then
+                printf 'HOSTPULSE_PLUGIN_DIR=%s\n' "$PLUGIN_DIR"
+            fi
         fi
     } | write_file "$env_dest" 0644
+
+    local dropin_dir="${unit_dir}/${SERVICE}.service.d"
+    local group_dropin="${dropin_dir}/group.conf"
+    if [[ "$ROLE" == "agent" && -n "$GROUP" ]]; then
+        run mkdir -p "$dropin_dir"
+        {
+            printf '# Supplementary group set by deploy/install-linux.sh.\n'
+            printf '[Service]\n'
+            printf 'SupplementaryGroups=%s\n' "$GROUP"
+        } | write_file "$group_dropin" 0644
+    elif [[ -f "$group_dropin" ]]; then
+        run rm -f "$group_dropin"
+        if (( ! DRY_RUN )); then
+            rmdir "$dropin_dir" 2>/dev/null || true
+        fi
+    fi
 
     run_svc systemctl daemon-reload
     run_svc systemctl enable "$SERVICE"
@@ -422,11 +574,16 @@ do_install() {
 
 do_uninstall() {
     local unit_dest="${ROOT}/etc/systemd/system/${SERVICE}.service"
+    local dropin_dir="${ROOT}/etc/systemd/system/${SERVICE}.service.d"
+    local group_dropin="${dropin_dir}/group.conf"
     local env_dest="${ROOT}/etc/default/${SERVICE}"
     local bin_dest="${ROOT}/usr/local/bin/${SERVICE}"
 
     run_svc_ok systemctl disable --now "$SERVICE"
-    run rm -f "$unit_dest" "$env_dest" "$bin_dest"
+    run rm -f "$unit_dest" "$group_dropin" "$env_dest" "$bin_dest"
+    if (( ! DRY_RUN )) && [[ -d "$dropin_dir" ]]; then
+        rmdir "$dropin_dir" 2>/dev/null || true
+    fi
     run_svc systemctl daemon-reload
     run_svc_ok systemctl reset-failed "$SERVICE"
 

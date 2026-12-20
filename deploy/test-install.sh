@@ -116,11 +116,20 @@ check "static install-macos.sh bash 3.2 syntax" 1 \
 # Linux, agent role
 
 check "linux agent dry-run full" 0 \
-    bash "$LINUX_SH" --dry-run --watcher wh --name n1 --interval-ms 500 --all-temps --binary "$AGENT_BIN"
+    bash "$LINUX_SH" --dry-run --watcher wh --name n1 --interval-ms 500 --all-temps \
+    --disk / --disk /home/alice/data:/data --group storage \
+    --plugin-dir /etc/hostpulse/plugins --plugin-data-dir /run/hostpulse/data \
+    --plugin-interval-ms 3000 --plugin-timeout-ms 1500 --binary "$AGENT_BIN"
 has "linux agent dry-run watcher" "HOSTPULSE_WATCHER=wh"
 has "linux agent dry-run name" "HOSTPULSE_NAME=n1"
 has "linux agent dry-run interval" "HOSTPULSE_INTERVAL_MS=500"
 has "linux agent dry-run all-temps" "HOSTPULSE_ALL_TEMPS=true"
+has "linux agent dry-run disks" "HOSTPULSE_DISKS=/,/home/alice/data:/data"
+has "linux agent dry-run group" "SupplementaryGroups=storage"
+has "linux agent dry-run plugin-dir" "HOSTPULSE_PLUGIN_DIR=/etc/hostpulse/plugins"
+has "linux agent dry-run plugin-data-dir" "HOSTPULSE_PLUGIN_DATA_DIR=/run/hostpulse/data"
+has "linux agent dry-run plugin-interval" "HOSTPULSE_PLUGIN_INTERVAL_MS=3000"
+has "linux agent dry-run plugin-timeout" "HOSTPULSE_PLUGIN_TIMEOUT_MS=1500"
 has "linux agent dry-run daemon-reload" "systemctl daemon-reload"
 has "linux agent dry-run enable" "systemctl enable hostpulse-agent"
 has "linux agent dry-run restart" "systemctl restart hostpulse-agent"
@@ -176,11 +185,22 @@ else
 fi
 
 check "linux agent root second run" 0 \
-    bash "$LINUX_SH" --root "${T}/r1" --watcher wh2 --name n2 --binary "$AGENT_BIN"
+    bash "$LINUX_SH" --root "${T}/r1" --watcher wh2 --name n2 --group storage --binary "$AGENT_BIN"
 OUT=$(cat "${T}/r1/etc/default/hostpulse-agent")
 has "linux agent second run watcher" "HOSTPULSE_WATCHER=wh2"
 has "linux agent second run name" "HOSTPULSE_NAME=n2"
 lacks "linux agent second run old name" "n1"
+OUT=$(cat "${T}/r1/etc/systemd/system/hostpulse-agent.service.d/group.conf")
+has "linux agent second run group dropin" "SupplementaryGroups=storage"
+
+check "linux agent root third run clears group" 0 \
+    bash "$LINUX_SH" --root "${T}/r1" --watcher wh2 --name n2 --binary "$AGENT_BIN"
+OUT=""
+if [[ ! -e "${T}/r1/etc/systemd/system/hostpulse-agent.service.d/group.conf" ]]; then
+    ok "linux agent third run removes group dropin"
+else
+    fail "linux agent third run removes group dropin" "group.conf still exists"
+fi
 
 check "linux agent root uninstall" 0 \
     bash "$LINUX_SH" --uninstall --root "${T}/r1"
@@ -204,11 +224,13 @@ has "linux agent uninstall daemon-reload" "systemctl daemon-reload"
 check "linux watcher dry-run full" 0 \
     bash "$LINUX_SH" --role watcher --dry-run \
     --udp 0.0.0.0:47531 --http 127.0.0.1:47530 --history 5m --forget-after 2h \
+    --plugin-dir /etc/hostpulse/watcher-plugins \
     --binary "$WATCHER_BIN"
 has "linux watcher dry-run udp" "HOSTPULSE_UDP=0.0.0.0:47531"
 has "linux watcher dry-run http" "HOSTPULSE_HTTP=127.0.0.1:47530"
 has "linux watcher dry-run history" "HOSTPULSE_HISTORY=5m"
 has "linux watcher dry-run forget-after" "HOSTPULSE_FORGET_AFTER=2h"
+has "linux watcher dry-run plugin-dir" "HOSTPULSE_PLUGIN_DIR=/etc/hostpulse/watcher-plugins"
 has "linux watcher dry-run restart" "systemctl restart hostpulse-watcher"
 
 check "linux watcher dry-run minimal" 0 \
@@ -282,6 +304,24 @@ check_usage_error "linux err role foo" \
     bash "$LINUX_SH" --role foo
 check_usage_error "linux err watcher role with watcher opt" \
     bash "$LINUX_SH" --role watcher --watcher wh
+check_usage_error "linux err watcher role with plugin-data-dir" \
+    bash "$LINUX_SH" --role watcher --plugin-data-dir /run/hostpulse
+check_usage_error "linux err watcher role with disk" \
+    bash "$LINUX_SH" --role watcher --disk /
+check_usage_error "linux err watcher role with group" \
+    bash "$LINUX_SH" --role watcher --group storage
+check_usage_error "linux err disk relative" \
+    bash "$LINUX_SH" --dry-run --binary "$AGENT_BIN" --watcher wh --disk data
+check_usage_error "linux err disk empty label" \
+    bash "$LINUX_SH" --dry-run --binary "$AGENT_BIN" --watcher wh --disk /data:
+check_usage_error "linux err disk comma" \
+    bash "$LINUX_SH" --dry-run --binary "$AGENT_BIN" --watcher wh --disk /,/data
+check_usage_error "linux err plugin-interval-ms 249" \
+    bash "$LINUX_SH" --dry-run --binary "$AGENT_BIN" --watcher wh --plugin-interval-ms 249
+check_usage_error "linux err plugin-timeout-ms 99" \
+    bash "$LINUX_SH" --dry-run --binary "$AGENT_BIN" --watcher wh --plugin-timeout-ms 99
+check_usage_error "linux err uninstall with plugin-dir" \
+    bash "$LINUX_SH" --uninstall --plugin-dir /etc/hostpulse/plugins
 check_usage_error "linux err agent role with udp opt" \
     bash "$LINUX_SH" --watcher wh --udp 0.0.0.0:1
 check_usage_error "linux err watcher history space" \
@@ -313,7 +353,11 @@ fi
 # macOS script (run on Linux)
 
 check "macos dry-run full" 0 \
-    bash "$MACOS_SH" --dry-run --watcher wh:47531 --name m1 --interval-ms 500 --all-temps --binary "$AGENT_BIN"
+    bash "$MACOS_SH" --dry-run --watcher wh:47531 --name m1 --interval-ms 500 --all-temps \
+    --disk / --disk /Volumes/Work:Work \
+    --plugin-dir /usr/local/etc/hostpulse/plugins \
+    --plugin-data-dir /usr/local/var/hostpulse/data \
+    --plugin-interval-ms 3000 --plugin-timeout-ms 1500 --binary "$AGENT_BIN"
 has "macos dry-run label" "<string>dev.hostpulse.agent</string>"
 has "macos dry-run watcher flag" "<string>--watcher</string>"
 has "macos dry-run watcher val" "<string>wh:47531</string>"
@@ -322,6 +366,17 @@ has "macos dry-run name val" "<string>m1</string>"
 has "macos dry-run interval flag" "<string>--interval-ms</string>"
 has "macos dry-run interval val" "<string>500</string>"
 has "macos dry-run all-temps" "<string>--all-temps</string>"
+has "macos dry-run disk flag" "<string>--disk</string>"
+has "macos dry-run disk root" "<string>/</string>"
+has "macos dry-run disk work" "<string>/Volumes/Work:Work</string>"
+has "macos dry-run plugin-dir flag" "<string>--plugin-dir</string>"
+has "macos dry-run plugin-dir val" "<string>/usr/local/etc/hostpulse/plugins</string>"
+has "macos dry-run plugin-data-dir flag" "<string>--plugin-data-dir</string>"
+has "macos dry-run plugin-data-dir val" "<string>/usr/local/var/hostpulse/data</string>"
+has "macos dry-run plugin-interval flag" "<string>--plugin-interval-ms</string>"
+has "macos dry-run plugin-interval val" "<string>3000</string>"
+has "macos dry-run plugin-timeout flag" "<string>--plugin-timeout-ms</string>"
+has "macos dry-run plugin-timeout val" "<string>1500</string>"
 has "macos dry-run user" "<string>nobody</string>"
 has "macos dry-run log path" "/var/log/hostpulse-agent.log"
 has "macos dry-run bootout" "launchctl bootout system/dev.hostpulse.agent"
@@ -399,6 +454,14 @@ check_usage_error "macos err role option" \
     bash "$MACOS_SH" --role watcher
 check_usage_error "macos err uninstall with watcher" \
     bash "$MACOS_SH" --uninstall --watcher wh
+check_usage_error "macos err plugin-timeout-ms 50" \
+    bash "$MACOS_SH" --dry-run --binary "$AGENT_BIN" --watcher wh --plugin-timeout-ms 50
+check_usage_error "macos err uninstall with plugin-dir" \
+    bash "$MACOS_SH" --uninstall --plugin-dir /tmp/p
+check_usage_error "macos err disk relative" \
+    bash "$MACOS_SH" --dry-run --binary "$AGENT_BIN" --watcher wh --disk Work
+check_usage_error "macos err uninstall with disk" \
+    bash "$MACOS_SH" --uninstall --disk /
 
 # macOS, environment errors
 

@@ -1,9 +1,9 @@
 //! In-memory history of the reports from each host.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 
-use proto::Report;
+use proto::{MAX_PLUGIN_PAYLOAD_LEN, MAX_PLUGINS, PluginData, Report, is_valid_tag};
 use serde::Serialize;
 
 /// The watcher drops a report that has more than this number of CPU threads.
@@ -67,6 +67,7 @@ struct Host {
     last_seq: u32,
     last_seen: u64,
     samples: VecDeque<Sample>,
+    plugins: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,6 +75,8 @@ pub struct HostSnapshot<'a> {
     #[serde(flatten)]
     pub meta: &'a HostMeta,
     pub samples: &'a VecDeque<Sample>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: &'a BTreeMap<String, serde_json::Value>,
 }
 
 /// The result of [`State::insert`].
@@ -113,6 +116,9 @@ impl State {
         if !valid(&report) {
             return Insert::Invalid;
         }
+        let Some(plugins) = parse_plugins(&report.plugins) else {
+            return Insert::Invalid;
+        };
         if !self.hosts.contains_key(&report.host) && self.hosts.len() >= MAX_HOSTS {
             return Insert::TooManyHosts;
         }
@@ -130,6 +136,7 @@ impl State {
             last_seq: 0,
             last_seen: 0,
             samples: VecDeque::new(),
+            plugins: BTreeMap::new(),
         });
 
         if host.meta.received > 0 {
@@ -153,6 +160,7 @@ impl State {
         host.meta.received += 1;
         host.last_seq = report.seq;
         host.last_seen = now;
+        host.plugins = plugins;
 
         host.samples.push_back(Sample {
             t: now,
@@ -176,10 +184,10 @@ impl State {
         Insert::Accepted
     }
 
-    /// Returns the host data and the newest sample, for the stream to the dashboard.
-    pub fn latest(&self, name: &str) -> Option<(&HostMeta, &Sample)> {
+    /// Returns the host data, newest sample, and plugin payloads for the dashboard stream.
+    pub fn latest(&self, name: &str) -> Option<(&HostMeta, &Sample, &BTreeMap<String, serde_json::Value>)> {
         let host = self.hosts.get(name)?;
-        Some((&host.meta, host.samples.back()?))
+        Some((&host.meta, host.samples.back()?, &host.plugins))
     }
 
     /// Removes old samples. Removes the hosts that sent nothing for the
@@ -207,7 +215,7 @@ impl State {
         let mut hosts: Vec<_> = self
             .hosts
             .values()
-            .map(|h| HostSnapshot { meta: &h.meta, samples: &h.samples })
+            .map(|h| HostSnapshot { meta: &h.meta, samples: &h.samples, plugins: &h.plugins })
             .collect();
         hosts.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         hosts
@@ -223,6 +231,22 @@ fn valid(r: &Report) -> bool {
         && r.temps.iter().all(|t| t.label.len() <= MAX_TEXT)
         && r.disks.len() <= MAX_DISKS
         && r.disks.iter().all(|d| !d.mount.is_empty() && d.mount.len() <= MAX_TEXT && d.used <= d.total)
+        && r.plugins.len() <= MAX_PLUGINS
+}
+
+fn parse_plugins(items: &[PluginData]) -> Option<BTreeMap<String, serde_json::Value>> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        if !is_valid_tag(&item.tag) || item.payload.len() > MAX_PLUGIN_PAYLOAD_LEN {
+            return None;
+        }
+        if map.contains_key(&item.tag) {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(&item.payload).ok()?;
+        map.insert(item.tag.clone(), val);
+    }
+    Some(map)
 }
 
 #[cfg(test)]
@@ -247,6 +271,7 @@ mod tests {
             cpu_temp: Some(55.55),
             temps: vec![],
             disks: vec![proto::Disk { mount: "/".into(), total: 1000, used: 400 }],
+            plugins: vec![],
         }
     }
 
@@ -271,7 +296,7 @@ mod tests {
     fn rounds_values() {
         let mut s = State::new(60_000, 600_000);
         s.insert(report("a", 1), addr(), 0);
-        let (_, sample) = s.latest("a").unwrap();
+        let (_, sample, _) = s.latest("a").unwrap();
         assert_eq!(sample.cpu, 12.3);
         assert_eq!(sample.threads, vec![1.3, 99.9]);
         assert_eq!(sample.temp, Some(55.6));
@@ -285,7 +310,7 @@ mod tests {
         assert_eq!(s.insert(report("a", 5), addr(), 1000), Insert::Accepted);
         assert_eq!(s.insert(report("a", 4), addr(), 1001), Insert::OutOfOrder);
         assert_eq!(s.insert(report("a", 5), addr(), 1002), Insert::OutOfOrder);
-        let (meta, _) = s.latest("a").unwrap();
+        let (meta, _, _) = s.latest("a").unwrap();
         assert_eq!(meta.lost, 3);
         assert_eq!(meta.received, 2);
         // An agent restart starts the sequence again at 1.
@@ -325,5 +350,52 @@ mod tests {
         }
         assert_eq!(s.insert(report("extra", 1), addr(), 0), Insert::TooManyHosts);
         assert_eq!(s.insert(report("h0", 2), addr(), 1), Insert::Accepted);
+    }
+
+    #[test]
+    fn stores_and_validates_plugin_payloads() {
+        let mut s = State::new(60_000, 600_000);
+
+        let mut ok = report("a", 1);
+        ok.plugins = vec![PluginData {
+            tag: "box-locks".into(),
+            payload: r#"{"mode":"shared","slots":4}"#.into(),
+        }];
+        assert_eq!(s.insert(ok, addr(), 0), Insert::Accepted);
+        let (_, _, plugins) = s.latest("a").unwrap();
+        assert_eq!(plugins["box-locks"]["mode"], "shared");
+
+        // A later report with no plugins clears the stored plugin map.
+        assert_eq!(s.insert(report("a", 2), addr(), 1000), Insert::Accepted);
+        assert!(s.latest("a").unwrap().2.is_empty());
+
+        // Invalid tag, invalid JSON, duplicate tag, and oversized payload fail.
+        let mut bad_tag = report("a", 3);
+        bad_tag.plugins = vec![PluginData { tag: "../x".into(), payload: "{}".into() }];
+        assert_eq!(s.insert(bad_tag, addr(), 2000), Insert::Invalid);
+
+        let mut bad_json = report("a", 3);
+        bad_json.plugins = vec![PluginData { tag: "box-locks".into(), payload: "{bad".into() }];
+        assert_eq!(s.insert(bad_json, addr(), 2000), Insert::Invalid);
+
+        let mut dup = report("a", 3);
+        dup.plugins = vec![
+            PluginData { tag: "box-locks".into(), payload: "1".into() },
+            PluginData { tag: "box-locks".into(), payload: "2".into() },
+        ];
+        assert_eq!(s.insert(dup, addr(), 2000), Insert::Invalid);
+
+        let mut too_big = report("a", 3);
+        too_big.plugins = vec![PluginData {
+            tag: "box-locks".into(),
+            payload: format!("\"{}\"", "x".repeat(MAX_PLUGIN_PAYLOAD_LEN)),
+        }];
+        assert_eq!(s.insert(too_big, addr(), 2000), Insert::Invalid);
+
+        let mut too_many = report("a", 3);
+        too_many.plugins = (0..=MAX_PLUGINS)
+            .map(|i| PluginData { tag: format!("p{i}"), payload: "1".into() })
+            .collect();
+        assert_eq!(s.insert(too_many, addr(), 2000), Insert::Invalid);
     }
 }

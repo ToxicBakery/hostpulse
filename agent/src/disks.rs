@@ -4,7 +4,7 @@
 //! external USB drives, optical media, disk images, network mounts, virtual
 //! filesystems, and phone storage mounts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -14,24 +14,68 @@ use sysinfo::{DiskRefreshKind, Disks};
 
 /// The maximum number of disks in one report.
 const MAX_DISKS: usize = 16;
-/// The maximum byte length of a mount path that the watcher accepts.
+/// The maximum byte length of a mount path or label that the watcher accepts.
 const MAX_MOUNT_LEN: usize = 128;
 /// How often the agent refreshes the disk list and disk space.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// One user-configured disk mount point and its display label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSpec {
+    pub mount: String,
+    pub label: String,
+}
+
+/// Parses a `--disk` value in the form `MOUNT` or `MOUNT:LABEL`.
+pub fn parse_disk_spec(raw: &str) -> Result<DiskSpec, String> {
+    let (mount_raw, label_raw) = match raw.split_once(':') {
+        Some((m, l)) => (m, l),
+        None => (raw, ""),
+    };
+    let mount = normalize_mount(mount_raw);
+    if mount.is_empty() || !mount.starts_with('/') {
+        return Err(format!("disk mount must start with '/': \"{raw}\""));
+    }
+    let label = if raw.contains(':') { label_raw.to_string() } else { mount.clone() };
+    if label.is_empty() {
+        return Err(format!("disk label must not be empty: \"{raw}\""));
+    }
+    if label.len() > MAX_MOUNT_LEN {
+        return Err(format!("disk label exceeds {MAX_MOUNT_LEN} bytes: \"{label}\""));
+    }
+    Ok(DiskSpec { mount, label })
+}
+
+fn normalize_mount(m: &str) -> String {
+    if m.is_empty() {
+        return String::new();
+    }
+    let trimmed = m.trim_end_matches('/');
+    if trimmed.is_empty() { "/".to_string() } else { trimmed.to_string() }
+}
+
 pub struct DiskCollector {
     disks: Disks,
+    configured: Vec<DiskSpec>,
+    warned: HashSet<String>,
     cached: Vec<Disk>,
     last_refresh: Option<Instant>,
 }
 
 impl DiskCollector {
-    pub fn new() -> Self {
+    pub fn new(mut configured: Vec<DiskSpec>) -> Self {
+        configured.truncate(MAX_DISKS);
         let disks = Disks::new().unwrap_or_else(|e| {
             eprintln!("hostpulse-agent: no disk list: {e}");
             Disks::new().expect("empty disk list")
         });
-        let mut collector = Self { disks, cached: Vec::new(), last_refresh: None };
+        let mut collector = Self {
+            disks,
+            configured,
+            warned: HashSet::new(),
+            cached: Vec::new(),
+            last_refresh: None,
+        };
         collector.refresh();
         for d in &collector.cached {
             eprintln!("hostpulse-agent: disk \"{}\"", d.mount);
@@ -49,10 +93,63 @@ impl DiskCollector {
 
     fn refresh(&mut self) {
         self.disks.refresh_specifics(true, DiskRefreshKind::nothing().with_storage());
-        let raw: Vec<RawDisk> = self.disks.iter().map(RawDisk::from_sysinfo).collect();
-        self.cached = select_disks(raw);
+        if self.configured.is_empty() {
+            let raw: Vec<RawDisk> = self.disks.iter().map(RawDisk::from_sysinfo).collect();
+            self.cached = select_disks(raw);
+        } else {
+            let by_mount: HashMap<String, (u64, u64)> = self
+                .disks
+                .iter()
+                .filter(|d| d.total_space() > 0)
+                .map(|d| {
+                    let mount = normalize_mount(&d.mount_point().to_string_lossy());
+                    (mount, (d.total_space(), d.available_space()))
+                })
+                .collect();
+            self.cached = select_configured_disks(&self.configured, &by_mount, &mut self.warned);
+        }
         self.last_refresh = Some(Instant::now());
     }
+}
+
+fn select_configured_disks(
+    configured: &[DiskSpec],
+    by_mount: &HashMap<String, (u64, u64)>,
+    warned: &mut HashSet<String>,
+) -> Vec<Disk> {
+    let mut out = Vec::with_capacity(configured.len());
+    for spec in configured.iter().take(MAX_DISKS) {
+        let stats = by_mount.get(&spec.mount).copied().or_else(|| {
+            let canon = std::fs::canonicalize(&spec.mount).ok()?;
+            let key = normalize_mount(&canon.to_string_lossy());
+            by_mount.get(&key).copied()
+        });
+        match stats {
+            Some((total, available)) => {
+                warned.remove(&spec.mount);
+                out.push(Disk {
+                    mount: spec.label.clone(),
+                    total,
+                    used: total.saturating_sub(available),
+                });
+            }
+            None => {
+                if warned.insert(spec.mount.clone()) {
+                    match std::fs::metadata(&spec.mount) {
+                        Err(e) => eprintln!(
+                            "hostpulse-agent: disk \"{}\" is not accessible: {e}",
+                            spec.mount
+                        ),
+                        Ok(_) => eprintln!(
+                            "hostpulse-agent: disk \"{}\" is not a mounted filesystem",
+                            spec.mount
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -224,13 +321,15 @@ fn has_path_prefix(path: &str, prefix: &str) -> bool {
     path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Returns true for mount paths used for removable media, containers, snaps,
-/// pseudo filesystems, or macOS system helper volumes.
+/// Returns true for mount paths used for boot partitions, removable media,
+/// containers, snaps, pseudo filesystems, or macOS system helper volumes.
 fn is_ignored_mount(mount: &str) -> bool {
     if mount.is_empty() || mount.len() > MAX_MOUNT_LEN {
         return true;
     }
     const PREFIXES: &[&str] = &[
+        "/boot",
+        "/efi",
         "/media",
         "/run",
         "/snap",
@@ -405,22 +504,61 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_bind_mounts_and_sorts_root_first() {
+    fn deduplicates_bind_mounts_ignores_boot_and_sorts_root_first() {
         let disks = select_disks(vec![
             raw("/dev/dm-1", "/srv/bind", "ext4", 1000, 200),
-            raw("/dev/nvme1n1p1", "/boot", "ext4", 500, 300),
+            raw("/dev/nvme1n1p2", "/boot", "ext4", 500, 300),
+            raw("/dev/nvme1n1p1", "/boot/efi", "vfat", 500, 490),
+            raw("/dev/nvme1n1p4", "/efi", "vfat", 500, 490),
             raw("/dev/dm-1", "/", "ext4", 1000, 200),
             raw("/dev/dm-2", "/data", "xfs", 4000, 1000),
+            raw("/dev/dm-3", "/archive", "ext4", 2000, 500),
         ]);
 
         assert_eq!(
             disks,
             vec![
                 Disk { mount: "/".into(), total: 1000, used: 800 },
-                Disk { mount: "/boot".into(), total: 500, used: 200 },
+                Disk { mount: "/archive".into(), total: 2000, used: 1500 },
                 Disk { mount: "/data".into(), total: 4000, used: 3000 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_and_selects_configured_disks_in_order() {
+        let specs = vec![
+            parse_disk_spec("/").unwrap(),
+            parse_disk_spec("/home/alice/projects/:/projects").unwrap(),
+            parse_disk_spec("/home/alice/data:/data").unwrap(),
+        ];
+        assert_eq!(specs[0], DiskSpec { mount: "/".into(), label: "/".into() });
+        assert_eq!(
+            specs[1],
+            DiskSpec { mount: "/home/alice/projects".into(), label: "/projects".into() }
+        );
+        assert!(parse_disk_spec("").is_err());
+        assert!(parse_disk_spec("relative/path").is_err());
+        assert!(parse_disk_spec("/data:").is_err());
+        assert!(parse_disk_spec(":label").is_err());
+
+        let mut by_mount = HashMap::new();
+        by_mount.insert("/".into(), (1000, 300));
+        by_mount.insert("/boot".into(), (500, 400));
+        by_mount.insert("/home/alice/projects".into(), (2000, 1500));
+        by_mount.insert("/home/alice/data".into(), (4000, 1000));
+
+        let mut warned = HashSet::new();
+        let selected = select_configured_disks(&specs, &by_mount, &mut warned);
+        assert_eq!(
+            selected,
+            vec![
+                Disk { mount: "/".into(), total: 1000, used: 700 },
+                Disk { mount: "/projects".into(), total: 2000, used: 500 },
+                Disk { mount: "/data".into(), total: 4000, used: 3000 },
+            ]
+        );
+        assert!(warned.is_empty());
     }
 
     #[test]

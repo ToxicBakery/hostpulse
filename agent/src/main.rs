@@ -5,14 +5,17 @@
 //! datagrams are lost and the agent continues.
 
 mod disks;
+mod plugins;
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use disks::DiskCollector;
+use disks::{DiskCollector, DiskSpec, parse_disk_spec};
+use plugins::{PluginCollector, PluginConfig};
 use proto::{Report, Temp};
 use sysinfo::{Components, CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
@@ -40,6 +43,28 @@ struct Args {
     /// Send all temperature sensors, not only the CPU sensors.
     #[arg(long, env = "HOSTPULSE_ALL_TEMPS")]
     all_temps: bool,
+
+    /// Disk mount points to report, as MOUNT or MOUNT:LABEL. Repeat or separate with commas.
+    #[arg(long = "disk", env = "HOSTPULSE_DISKS", value_delimiter = ',', value_parser = parse_disk_spec)]
+    disks: Vec<DiskSpec>,
+
+    /// Directory of executable plugin programs that print JSON to stdout.
+    #[arg(long, env = "HOSTPULSE_PLUGIN_DIR")]
+    plugin_dir: Option<PathBuf>,
+
+    /// Directory of drop-in `<tag>.json` plugin data files.
+    #[arg(long, env = "HOSTPULSE_PLUGIN_DATA_DIR")]
+    plugin_data_dir: Option<PathBuf>,
+
+    /// Interval to run executable plugins, in milliseconds. The minimum is 250.
+    #[arg(long, env = "HOSTPULSE_PLUGIN_INTERVAL_MS", default_value_t = 5000,
+          value_parser = clap::value_parser!(u64).range(250..))]
+    plugin_interval_ms: u64,
+
+    /// Timeout for one executable plugin run, in milliseconds. The minimum is 100.
+    #[arg(long, env = "HOSTPULSE_PLUGIN_TIMEOUT_MS", default_value_t = 2000,
+          value_parser = clap::value_parser!(u64).range(100..))]
+    plugin_timeout_ms: u64,
 
     /// Print each report to stdout.
     #[arg(long)]
@@ -75,12 +100,12 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut buf = Vec::with_capacity(2048);
     let mut next = Instant::now();
     loop {
-        let report = collector.collect();
+        let mut report = collector.collect();
         if args.verbose {
             println!("{report:?}");
         }
 
-        let datagram = proto::encode(&report, &mut buf)?;
+        let datagram = encode_fitted(&mut report, &mut buf)?;
         let failed = match socket.send_to(datagram, addr) {
             Ok(_) => false,
             Err(e) => {
@@ -114,6 +139,34 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             next = now;
         }
     }
+}
+
+fn encode_fitted<'a>(
+    report: &mut Report,
+    buf: &'a mut Vec<u8>,
+) -> Result<&'a [u8], Box<dyn std::error::Error>> {
+    loop {
+        let len = proto::encode(report, buf)?.len();
+        if len <= proto::MAX_DATAGRAM || report.plugins.is_empty() {
+            break;
+        }
+        // Drop the largest plugin payload so the core metrics still fit in one datagram.
+        let idx = report
+            .plugins
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, p)| p.payload.len())
+            .map(|(i, _)| i)
+            .unwrap();
+        let dropped = report.plugins.remove(idx);
+        eprintln!(
+            "hostpulse-agent: drop plugin \"{}\" ({} bytes) to stay under {} bytes",
+            dropped.tag,
+            dropped.payload.len(),
+            proto::MAX_DATAGRAM
+        );
+    }
+    Ok(buf.as_slice())
 }
 
 fn with_default_port(target: &str) -> String {
@@ -160,6 +213,7 @@ struct Collector {
     /// The indices in `components` of the sensors to send.
     temp_indices: Vec<usize>,
     disks: DiskCollector,
+    plugins: PluginCollector,
     host: String,
     os: String,
     cpu_cores: u16,
@@ -191,7 +245,7 @@ impl Collector {
         for &i in &temp_indices {
             eprintln!("hostpulse-agent: sensor \"{}\"", components[i].label());
         }
-        let disks = DiskCollector::new();
+        let disks = DiskCollector::new(args.disks.clone());
 
         let host = args
             .name
@@ -205,12 +259,20 @@ impl Collector {
             .ok()
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(0);
+        let plugins = PluginCollector::new(PluginConfig {
+            plugin_dir: args.plugin_dir.clone(),
+            data_dir: args.plugin_data_dir.clone(),
+            interval: Duration::from_millis(args.plugin_interval_ms),
+            timeout: Duration::from_millis(args.plugin_timeout_ms),
+            host: host.clone(),
+        });
 
         Ok(Self {
             sys,
             components,
             temp_indices,
             disks,
+            plugins,
             host,
             os,
             cpu_cores,
@@ -259,6 +321,7 @@ impl Collector {
             cpu_temp,
             temps,
             disks: self.disks.collect(),
+            plugins: self.plugins.collect(),
         }
     }
 }
@@ -321,5 +384,39 @@ mod tests {
         assert_eq!(with_default_port("::1"), format!("[::1]:{p}"));
         assert_eq!(with_default_port("[::1]"), format!("[::1]:{p}"));
         assert_eq!(with_default_port("[::1]:9000"), "[::1]:9000");
+    }
+
+    #[test]
+    fn encode_fitted_drops_largest_plugins_when_over_limit() {
+        let mut report = Report {
+            host: "box-01".into(),
+            os: "Linux".into(),
+            seq: 1,
+            interval_ms: 1000,
+            uptime_s: 10,
+            cpu_total: 10.0,
+            cpu_threads: vec![10.0],
+            cpu_cores: 1,
+            load: [0.1, 0.1, 0.1],
+            mem_total: 1000,
+            mem_used: 500,
+            swap_total: 0,
+            swap_used: 0,
+            cpu_temp: None,
+            temps: vec![],
+            disks: vec![],
+            plugins: (0..6)
+                .map(|i| proto::PluginData {
+                    tag: format!("p{i}"),
+                    payload: format!("\"{}\"", "x".repeat(3500 + i * 50)),
+                })
+                .collect(),
+        };
+        let mut buf = Vec::new();
+        let bytes = encode_fitted(&mut report, &mut buf).unwrap();
+        assert!(bytes.len() <= proto::MAX_DATAGRAM);
+        assert!(!report.plugins.is_empty());
+        assert!(report.plugins.len() < 6);
+        assert_eq!(proto::decode(bytes).unwrap(), report);
     }
 }

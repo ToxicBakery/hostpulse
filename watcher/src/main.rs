@@ -1,15 +1,18 @@
 //! hostpulse watcher: receives UDP reports from agents, keeps a short history
 //! in memory, and streams it to a web dashboard over a WebSocket.
 
+mod plugins;
 mod state;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State as AxumState;
-use axum::http::header;
+use axum::extract::{Path as AxumPath, State as AxumState};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -18,6 +21,7 @@ use serde::Serialize;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::broadcast;
 
+use plugins::PluginAssets;
 use state::{HostMeta, HostSnapshot, Insert, Sample, State};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -40,6 +44,10 @@ struct Args {
     /// Remove a host from the dashboard when it sends nothing for this time.
     #[arg(long, env = "HOSTPULSE_FORGET_AFTER", default_value = "1h", value_parser = parse_duration)]
     forget_after: Duration,
+
+    /// Directory of dashboard plugin `.js` and `.css` files.
+    #[arg(long, env = "HOSTPULSE_PLUGIN_DIR")]
+    plugin_dir: Option<PathBuf>,
 }
 
 fn parse_duration(s: &str) -> Result<Duration, String> {
@@ -68,21 +76,28 @@ fn now_ms() -> u64 {
 struct App {
     state: Arc<Mutex<State>>,
     events: broadcast::Sender<Arc<str>>,
+    plugins: PluginAssets,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Event<'a> {
     Hello { history_ms: u64, now: u64, hosts: Vec<HostSnapshot<'a>> },
-    Sample { host: &'a HostMeta, sample: &'a Sample },
+    Sample {
+        host: &'a HostMeta,
+        sample: &'a Sample,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        plugins: &'a BTreeMap<String, serde_json::Value>,
+    },
     Forget { host: &'a str },
 }
 
 impl App {
-    fn new(history: Duration, forget_after: Duration) -> Self {
+    fn new(history: Duration, forget_after: Duration, plugin_dir: Option<PathBuf>) -> Self {
         let (events, _) = broadcast::channel(1024);
         let state = State::new(history.as_millis() as u64, forget_after.as_millis() as u64);
-        Self { state: Arc::new(Mutex::new(state)), events }
+        let plugins = PluginAssets::new(plugin_dir);
+        Self { state: Arc::new(Mutex::new(state)), events, plugins }
     }
 
     fn hello_json(&self) -> String {
@@ -111,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.history,
         args.forget_after
     );
-    let app = App::new(args.history, args.forget_after);
+    let app = App::new(args.history, args.forget_after, args.plugin_dir);
     tokio::select! {
         r = serve(app, udp, http) => r?,
         _ = tokio::signal::ctrl_c() => eprintln!("hostpulse-watcher: stop"),
@@ -126,6 +141,8 @@ async fn serve(app: App, udp: UdpSocket, http: TcpListener) -> std::io::Result<(
         .route("/", get(index))
         .route("/ws", get(ws_upgrade))
         .route("/api/state", get(api_state))
+        .route("/api/plugins", get(api_plugins))
+        .route("/plugins/{name}", get(plugin_asset))
         .with_state(app);
     axum::serve(http, router).await
 }
@@ -162,8 +179,8 @@ async fn receive(app: App, udp: UdpSocket) {
         let mut state = app.state.lock().unwrap();
         match state.insert(report, from, now) {
             Insert::Accepted => {
-                if let Some((host, sample)) = state.latest(&name) {
-                    app.publish(&Event::Sample { host, sample });
+                if let Some((host, sample, plugins)) = state.latest(&name) {
+                    app.publish(&Event::Sample { host, sample, plugins });
                 }
             }
             Insert::OutOfOrder => {}
@@ -192,6 +209,27 @@ async fn index() -> Response {
 
 async fn api_state(AxumState(app): AxumState<App>) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], app.hello_json()).into_response()
+}
+
+async fn api_plugins(AxumState(app): AxumState<App>) -> Response {
+    let body = serde_json::to_string(&app.plugins.list()).expect("serialize plugin list");
+    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-cache")], body)
+        .into_response()
+}
+
+async fn plugin_asset(AxumPath(name): AxumPath<String>, AxumState(app): AxumState<App>) -> Response {
+    match app.plugins.load(&name) {
+        Some((content_type, bytes)) => (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "no-cache"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn ws_upgrade(ws: WebSocketUpgrade, AxumState(app): AxumState<App>) -> Response {
@@ -253,11 +291,20 @@ mod tests {
 
     #[tokio::test]
     async fn udp_report_shows_in_api_state() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let plugin_dir = std::env::temp_dir().join(format!("hostpulse-http-plugins-{nonce}"));
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("box-locks.js"), "export const tag = 'box-locks';").unwrap();
+
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let udp_addr = udp.local_addr().unwrap();
         let http_addr = http.local_addr().unwrap();
-        tokio::spawn(serve(App::new(Duration::from_secs(60), Duration::from_secs(3600)), udp, http));
+        tokio::spawn(serve(
+            App::new(Duration::from_secs(60), Duration::from_secs(3600), Some(plugin_dir.clone())),
+            udp,
+            http,
+        ));
 
         let report = proto::Report {
             host: "test-box".into(),
@@ -276,6 +323,10 @@ mod tests {
             cpu_temp: Some(50.0),
             temps: vec![],
             disks: vec![proto::Disk { mount: "/".into(), total: 1000, used: 600 }],
+            plugins: vec![proto::PluginData {
+                tag: "box-locks".into(),
+                payload: r#"{"mode":"shared","slots":2}"#.into(),
+            }],
         };
         let mut buf = Vec::new();
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -294,8 +345,22 @@ mod tests {
         assert!(body.contains("\"name\":\"test-box\""), "{body}");
         assert!(body.contains("\"threads\":[40.0,44.0]"), "{body}");
         assert!(body.contains("\"mount\":\"/\""), "{body}");
+        assert!(body.contains("\"box-locks\":{\"mode\":\"shared\",\"slots\":2}"), "{body}");
+
+        let list = get(http_addr, "/api/plugins").await;
+        assert!(list.contains("/plugins/box-locks.js"), "{list}");
+
+        let asset = get(http_addr, "/plugins/box-locks.js").await;
+        assert!(asset.contains("200 OK"), "{asset}");
+        assert!(asset.contains("text/javascript"), "{asset}");
+        assert!(asset.contains("export const tag = 'box-locks';"), "{asset}");
+
+        let missing = get(http_addr, "/plugins/missing.js").await;
+        assert!(missing.contains("404"), "{missing}");
 
         let page = get(http_addr, "/").await;
         assert!(page.contains("hostpulse"), "index page");
+
+        let _ = std::fs::remove_dir_all(&plugin_dir);
     }
 }
