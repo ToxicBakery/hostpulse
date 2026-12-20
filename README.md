@@ -1,8 +1,8 @@
 # hostpulse
 
-hostpulse shows live CPU, memory, swap and CPU temperature data from a set of
-Linux and macOS hosts on one web page. It keeps no data on disk and has no
-login.
+hostpulse shows live CPU, memory, swap, disk space and CPU temperature data
+from a set of Linux and macOS hosts on one web page. It keeps no data on disk
+and has no login.
 
 hostpulse has two programs:
 
@@ -26,6 +26,7 @@ hostpulse, the agent pushes the data, and the watcher only listens.
 | Physical core count and load averages | `sysinfo` |
 | Memory used and total | `sysinfo` (Linux: total minus available) |
 | Swap used and total | `sysinfo` |
+| Disk space used and total for each local fixed filesystem | `sysinfo` disks |
 | CPU temperature, highest CPU sensor and each CPU sensor | `sysinfo` components |
 
 The agent selects the CPU temperature sensors by label:
@@ -38,6 +39,14 @@ The agent selects the CPU temperature sensors by label:
 
 Use `--all-temps` to send all sensors. The agent prints the sensors that it
 selected when it starts.
+
+The agent reports local fixed filesystems and ignores removable or temporary
+media (such as USB drives, SD cards, optical discs, disk images, network
+mounts, virtual filesystems, and phone storage). On Linux, the agent checks
+the mount path, the filesystem type, and the block device tree in
+`/sys/class/block`. On macOS, the agent uses CoreFoundation volume properties
+and ignores `/System/Volumes`. The agent prints the selected disks when it
+starts.
 
 ## Build
 
@@ -112,8 +121,7 @@ error, so a DNS change does not stop the reports.
   the values.
 - A cell for each logical CPU. The color shows the current usage. Move the
   pointer over a cell to see the value.
-- The load averages, the interval, and the count of lost datagrams.
-- A table view with one row for each host.
+- Disk space used and total for each local fixed filesystem with a meter.
 
 A host shows as Offline when it misses about four reports. The card stays
 until the `--forget-after` time.
@@ -185,7 +193,7 @@ Each file has the manual install steps in its header.
 
 ## Wire format
 
-Each datagram is `HPLS` (4 bytes), a version byte (now 1), and a
+Each datagram is `HPLS` (4 bytes), a version byte (now 2), and a
 [postcard](https://docs.rs/postcard) encoding of `proto::Report`. The watcher
 drops a datagram with a different header or version. Postcard is not
 self-describing, so change the version each time `Report` changes.

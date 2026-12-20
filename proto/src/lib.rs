@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// The first four bytes of each datagram.
 pub const MAGIC: [u8; 4] = *b"HPLS";
 /// The wire format version.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// The default UDP port of the watcher.
 pub const DEFAULT_UDP_PORT: u16 = 47_531;
 /// The largest datagram that the watcher accepts.
@@ -24,6 +24,17 @@ pub struct Temp {
     pub label: String,
     /// Degrees Celsius.
     pub celsius: f32,
+}
+
+/// Space data for one mounted local filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disk {
+    /// The mount path, for example "/" or "/home".
+    pub mount: String,
+    /// The total capacity in bytes.
+    pub total: u64,
+    /// The used space in bytes.
+    pub used: u64,
 }
 
 /// One snapshot of a host. An agent sends one report at each interval.
@@ -55,6 +66,8 @@ pub struct Report {
     pub cpu_temp: Option<f32>,
     /// The CPU temperature sensors.
     pub temps: Vec<Temp>,
+    /// The mounted local filesystems.
+    pub disks: Vec<Disk>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,6 +137,10 @@ mod tests {
             swap_used: 1 << 20,
             cpu_temp: Some(61.5),
             temps: vec![Temp { label: "k10temp Tctl".into(), celsius: 61.5 }],
+            disks: vec![
+                Disk { mount: "/".into(), total: 500 << 30, used: 200 << 30 },
+                Disk { mount: "/home".into(), total: 2000 << 30, used: 900 << 30 },
+            ],
         }
     }
 
@@ -153,9 +170,10 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         assert_eq!(decode(b"HPL"), Err(DecodeError::TooShort));
-        assert_eq!(decode(b"XXXX\x01abc"), Err(DecodeError::BadMagic));
+        assert_eq!(decode(b"XXXX\x02abc"), Err(DecodeError::BadMagic));
+        assert_eq!(decode(b"HPLS\x01abc"), Err(DecodeError::BadVersion(1)));
         assert_eq!(decode(b"HPLS\x09abc"), Err(DecodeError::BadVersion(9)));
-        assert!(matches!(decode(b"HPLS\x01\xff"), Err(DecodeError::Body(_))));
+        assert!(matches!(decode(b"HPLS\x02\xff"), Err(DecodeError::Body(_))));
         let mut buf = Vec::new();
         let bytes = encode(&sample(), &mut buf).unwrap().to_vec();
         assert!(decode(&bytes[..bytes.len() - 3]).is_err());

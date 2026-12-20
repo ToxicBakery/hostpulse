@@ -55,12 +55,6 @@ header {
 header h1 { font-size: 16px; margin: 0; font-weight: 600; }
 .muted { color: var(--text-secondary); }
 .conn { display: inline-flex; align-items: center; gap: 6px; }
-.spacer { flex: 1; }
-.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
-.seg button {
-  font: inherit; color: var(--text-secondary); background: none; border: 0; padding: 4px 12px; cursor: pointer;
-}
-.seg button[aria-pressed="true"] { color: var(--text-primary); background: var(--border); }
 main { padding: 16px 20px 40px; }
 #grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); }
 .empty { padding: 60px 0; text-align: center; }
@@ -91,7 +85,10 @@ canvas { display: block; width: 100%; }
 .chart.small { height: 70px; }
 .threads { display: grid; gap: 2px; grid-template-columns: repeat(auto-fill, minmax(14px, 1fr)); }
 .threads > i { height: 14px; border-radius: 3px; display: block; }
-.foot { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
+.disks { display: flex; flex-direction: column; gap: 6px; }
+.disk-head { display: flex; align-items: baseline; gap: 10px; font-size: 12px; }
+.disk-mount { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.disk-info { margin-left: auto; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 #tip {
   position: fixed; pointer-events: none; z-index: 10; display: none;
   background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border);
@@ -99,10 +96,6 @@ canvas { display: block; width: 100%; }
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 #tip .row { display: flex; align-items: center; gap: 6px; }
-table { width: 100%; border-collapse: collapse; background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
-th, td { text-align: right; padding: 8px 12px; border-bottom: 1px solid var(--grid); font-variant-numeric: tabular-nums; white-space: nowrap; }
-th { font-weight: 600; font-size: 12px; color: var(--text-secondary); }
-th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
 @media (max-width: 520px) { #grid { grid-template-columns: 1fr; } .stats { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -111,15 +104,9 @@ th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: l
   <h1>hostpulse</h1>
   <span class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text" class="muted">Connecting</span></span>
   <span id="summary" class="muted"></span>
-  <span class="spacer"></span>
-  <span class="seg" role="group" aria-label="View">
-    <button id="view-cards" aria-pressed="true">Cards</button>
-    <button id="view-table" aria-pressed="false">Table</button>
-  </span>
 </header>
 <main>
   <div id="grid"></div>
-  <div id="table-wrap" hidden></div>
   <div id="empty" class="empty muted">No hosts yet. Start an agent with <code>hostpulse-agent --watcher &lt;this host&gt;</code>.</div>
 </main>
 <div id="tip" role="tooltip"></div>
@@ -131,7 +118,6 @@ th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: l
 const hosts = new Map();        // name -> host view
 let historyMs = 60000;
 let clockOffset = 0;            // watcher clock minus browser clock
-let view = "cards";
 let colors = readColors();
 const serverNow = () => Date.now() + clockOffset;
 // A host is offline when it misses about four reports in a row.
@@ -161,7 +147,7 @@ function heatColor(pct) {
   return `rgb(${a.map((c, k) => Math.round(c + (b[k] - c) * f)).join(",")})`;
 }
 function bytes(n) {
-  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  const u = ["B", "KB", "MB", "GB", "TB", "PB"]; let i = 0;
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return (n >= 100 || i === 0 ? n.toFixed(0) : n.toFixed(1)) + " " + u[i];
 }
@@ -250,13 +236,17 @@ function createHost(name) {
   const thrGrid = el("div", "threads");
   thr.append(thrTitle, thrGrid);
 
-  const foot = el("div", "foot");
-  body.append(stats, usage, tempBox, thr);
-  card.append(head, body, foot);
+  const diskBox = el("div");
+  const diskTitle = el("div", "section-title", "Disks");
+  const diskList = el("div", "disks");
+  diskBox.append(diskTitle, diskList);
+
+  body.append(stats, usage, tempBox, thr, diskBox);
+  card.append(head, body);
 
   const h = {
     name, meta: null, samples: [], dirty: true, hover: { usage: null, temp: null },
-    el: { card, sub, sdot, stext, st, legend, usageChart, tempBox, tempChart, thrTitle, thrGrid, foot },
+    el: { card, sub, sdot, stext, st, legend, usageChart, tempBox, tempChart, thrTitle, thrGrid, diskBox, diskList },
   };
   bindChartHover(h, usageChart, "usage");
   bindChartHover(h, tempChart, "temp");
@@ -343,12 +333,28 @@ function renderHost(h, now) {
   for (let i = 0; i < n; i++) e.thrGrid.children[i].style.background = heatColor(last.threads[i]);
   e.thrGrid.setAttribute("aria-label", `Per-thread CPU usage, ${n} threads`);
 
-  const lossPct = m.received + m.lost > 0 ? (m.lost / (m.received + m.lost)) * 100 : 0;
-  e.foot.replaceChildren(
-    el("span", null, `Load ${last.load.map((v) => v.toFixed(2)).join(" / ")}`),
-    el("span", null, `Interval ${m.interval_ms} ms`),
-    el("span", null, `Lost ${m.lost} of ${m.received + m.lost} (${lossPct.toFixed(lossPct < 1 ? 2 : 1)}%)`),
-  );
+  const disks = last.disks || [];
+  e.diskBox.hidden = disks.length === 0;
+  if (disks.length > 0) {
+    e.diskList.replaceChildren(...disks.map((d) => {
+      const p = pct(d.used, d.total);
+      const free = Math.max(0, d.total - d.used);
+      const row = el("div", "disk-row");
+      row.title = `${d.mount}: ${bytes(d.used)} / ${bytes(d.total)} (${bytes(free)} free)`;
+      const head = el("div", "disk-head");
+      head.append(
+        el("span", "disk-mount", d.mount),
+        el("span", "disk-info", `${bytes(d.used)} / ${bytes(d.total)} · ${fmtPct(p)}%`),
+      );
+      const meter = el("div", "meter");
+      const fill = el("i");
+      fill.style.width = Math.min(100, p) + "%";
+      fill.style.background = p >= 90 ? colors.critical : p >= 80 ? colors.warning : colors.cpu;
+      meter.append(fill);
+      row.append(head, meter);
+      return row;
+    }));
+  }
 }
 
 // ---- line charts ------------------------------------------------------------------
@@ -482,30 +488,6 @@ function drawCharts(h, now) {
   if (!h.el.tempBox.hidden) drawChart(h, h.el.tempChart, tempSeries, now, tempDomain(h.samples), h.hover.temp);
 }
 
-// ---- table view ---------------------------------------------------------------------
-function renderTable(now) {
-  const wrap = document.getElementById("table-wrap");
-  const t = el("table");
-  const head = el("tr");
-  for (const c of ["Host", "Status", "CPU %", "Memory %", "Memory used", "Swap %", "CPU temp °C", "Load 1m", "Threads", "Uptime"]) head.append(el("th", null, c));
-  t.append(head);
-  for (const h of sortedHosts()) {
-    const p = h.samples[h.samples.length - 1]; if (!p || !h.meta) continue;
-    const off = isOffline(h, p, now);
-    const tr = el("tr");
-    tr.append(
-      el("td", null, h.name), el("td", null, off ? `Offline ${ago(now - p.t)}` : "Live"),
-      el("td", null, fmtPct(p.cpu)), el("td", null, fmtPct(pct(p.mem_used, p.mem_total))),
-      el("td", null, `${bytes(p.mem_used)} / ${bytes(p.mem_total)}`),
-      el("td", null, p.swap_total > 0 ? fmtPct(pct(p.swap_used, p.swap_total)) : "–"),
-      el("td", null, p.temp != null ? p.temp.toFixed(1) : "–"),
-      el("td", null, p.load[0].toFixed(2)), el("td", null, String(p.threads.length)), el("td", null, uptime(p.up)),
-    );
-    t.append(tr);
-  }
-  wrap.replaceChildren(t);
-}
-
 // ---- data -------------------------------------------------------------------------------
 function sortedHosts() { return [...hosts.values()].sort((a, b) => a.name.localeCompare(b.name)); }
 
@@ -576,24 +558,12 @@ function frame() {
   for (const h of hosts.values()) {
     const p = h.samples[h.samples.length - 1];
     if (p && h.meta && !isOffline(h, p, now)) live++;
-    if (view === "cards") { renderHost(h, now); drawCharts(h, now); }
+    renderHost(h, now);
+    drawCharts(h, now);
   }
-  if (view === "table") renderTable(now);
   document.getElementById("summary").textContent =
     hosts.size ? `${live} of ${hosts.size} host${hosts.size === 1 ? "" : "s"} live · history ${fmtSpan(Math.round(historyMs / 1000))}` : "";
 }
-
-function setView(v) {
-  view = v;
-  document.getElementById("view-cards").setAttribute("aria-pressed", String(v === "cards"));
-  document.getElementById("view-table").setAttribute("aria-pressed", String(v === "table"));
-  document.getElementById("grid").hidden = v !== "cards";
-  document.getElementById("table-wrap").hidden = v !== "table";
-  for (const h of hosts.values()) h.dirty = true;
-  frame();
-}
-document.getElementById("view-cards").onclick = () => setView("cards");
-document.getElementById("view-table").onclick = () => setView("table");
 
 setConn(false, "Connecting");
 connect();

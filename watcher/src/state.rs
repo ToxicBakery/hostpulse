@@ -10,7 +10,9 @@ use serde::Serialize;
 pub const MAX_THREADS: usize = 1024;
 /// The watcher drops a report that has more than this number of sensors.
 pub const MAX_TEMPS: usize = 64;
-/// The maximum length of a host name, an OS name or a sensor label.
+/// The watcher drops a report that has more than this number of disks.
+pub const MAX_DISKS: usize = 32;
+/// The maximum length of a host name, an OS name, a sensor label or a mount path.
 pub const MAX_TEXT: usize = 128;
 /// The watcher drops reports from new hosts when it knows this number of hosts.
 pub const MAX_HOSTS: usize = 512;
@@ -31,12 +33,20 @@ pub struct Sample {
     pub swap_total: u64,
     pub temp: Option<f32>,
     pub temps: Vec<TempOut>,
+    pub disks: Vec<DiskOut>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TempOut {
     pub label: String,
     pub c: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskOut {
+    pub mount: String,
+    pub used: u64,
+    pub total: u64,
 }
 
 /// The data about a host that does not change in each sample.
@@ -157,6 +167,7 @@ impl State {
             swap_total: report.swap_total,
             temp: report.cpu_temp.map(r1),
             temps: report.temps.into_iter().map(|t| TempOut { label: t.label, c: r1(t.celsius) }).collect(),
+            disks: report.disks.into_iter().map(|d| DiskOut { mount: d.mount, used: d.used, total: d.total }).collect(),
         });
         let cutoff = now.saturating_sub(self.history_ms);
         while host.samples.front().is_some_and(|s| s.t < cutoff) {
@@ -210,6 +221,8 @@ fn valid(r: &Report) -> bool {
         && r.cpu_threads.len() <= MAX_THREADS
         && r.temps.len() <= MAX_TEMPS
         && r.temps.iter().all(|t| t.label.len() <= MAX_TEXT)
+        && r.disks.len() <= MAX_DISKS
+        && r.disks.iter().all(|d| !d.mount.is_empty() && d.mount.len() <= MAX_TEXT && d.used <= d.total)
 }
 
 #[cfg(test)]
@@ -233,6 +246,7 @@ mod tests {
             swap_used: 0,
             cpu_temp: Some(55.55),
             temps: vec![],
+            disks: vec![proto::Disk { mount: "/".into(), total: 1000, used: 400 }],
         }
     }
 
@@ -299,6 +313,12 @@ mod tests {
         let mut r = report("a", 1);
         r.cpu_threads = vec![0.0; MAX_THREADS + 1];
         assert_eq!(s.insert(r, addr(), 0), Insert::Invalid);
+        let mut bad_disk = report("a", 1);
+        bad_disk.disks = vec![proto::Disk { mount: "/".into(), total: 100, used: 200 }];
+        assert_eq!(s.insert(bad_disk, addr(), 0), Insert::Invalid);
+        let mut too_many_disks = report("a", 1);
+        too_many_disks.disks = vec![proto::Disk { mount: "/".into(), total: 100, used: 10 }; MAX_DISKS + 1];
+        assert_eq!(s.insert(too_many_disks, addr(), 0), Insert::Invalid);
         assert_eq!(s.insert(report("", 1), addr(), 0), Insert::Invalid);
         for i in 0..MAX_HOSTS {
             assert_eq!(s.insert(report(&format!("h{i}"), 1), addr(), 0), Insert::Accepted);

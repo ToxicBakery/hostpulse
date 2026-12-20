@@ -1,8 +1,10 @@
-//! hostpulse agent: reads CPU, memory, swap and CPU temperature values and
-//! sends one UDP datagram to the watcher at each interval.
+//! hostpulse agent: reads CPU, memory, swap, disk space and CPU temperature
+//! values and sends one UDP datagram to the watcher at each interval.
 //!
 //! The agent keeps no connection state. If the watcher is not there, the
 //! datagrams are lost and the agent continues.
+
+mod disks;
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::process::ExitCode;
@@ -10,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use disks::DiskCollector;
 use proto::{Report, Temp};
 use sysinfo::{Components, CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
@@ -156,6 +159,7 @@ struct Collector {
     components: Components,
     /// The indices in `components` of the sensors to send.
     temp_indices: Vec<usize>,
+    disks: DiskCollector,
     host: String,
     os: String,
     cpu_cores: u16,
@@ -187,6 +191,7 @@ impl Collector {
         for &i in &temp_indices {
             eprintln!("hostpulse-agent: sensor \"{}\"", components[i].label());
         }
+        let disks = DiskCollector::new();
 
         let host = args
             .name
@@ -205,6 +210,7 @@ impl Collector {
             sys,
             components,
             temp_indices,
+            disks,
             host,
             os,
             cpu_cores,
@@ -252,6 +258,7 @@ impl Collector {
             swap_used: self.sys.used_swap(),
             cpu_temp,
             temps,
+            disks: self.disks.collect(),
         }
     }
 }

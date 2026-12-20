@@ -275,6 +275,7 @@ mod tests {
             swap_used: 0,
             cpu_temp: Some(50.0),
             temps: vec![],
+            disks: vec![proto::Disk { mount: "/".into(), total: 1000, used: 600 }],
         };
         let mut buf = Vec::new();
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -292,6 +293,7 @@ mod tests {
         assert!(body.contains("\"type\":\"hello\""), "{body}");
         assert!(body.contains("\"name\":\"test-box\""), "{body}");
         assert!(body.contains("\"threads\":[40.0,44.0]"), "{body}");
+        assert!(body.contains("\"mount\":\"/\""), "{body}");
 
         let page = get(http_addr, "/").await;
         assert!(page.contains("hostpulse"), "index page");
