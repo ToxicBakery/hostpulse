@@ -4,6 +4,11 @@ hostpulse shows live CPU, memory, swap, disk space and CPU temperature data
 from a set of Linux and macOS hosts on one web page. It keeps no data on disk
 and has no login.
 
+![The hostpulse dashboard with five host cards](docs/dashboard.png)
+
+The screenshot shows five demo hosts. The Box Locks section on each card comes
+from a plugin (see [Plugins](#plugins)).
+
 hostpulse has two programs:
 
 - **`hostpulse-agent`** runs on each monitored host. At each interval (default
