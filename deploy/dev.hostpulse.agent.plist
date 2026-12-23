@@ -25,10 +25,9 @@
   <true/>
   <key>ThrottleInterval</key>
   <integer>5</integer>
-  <key>Nice</key>
-  <integer>10</integer>
+  <!-- A Background job or a Nice value causes missed reports on a busy Mac. -->
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
   <key>StandardErrorPath</key>
   <string>/tmp/hostpulse-agent.log</string>
 </dict>

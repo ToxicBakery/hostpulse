@@ -397,10 +397,8 @@ plist_text() {
   <true/>
   <key>ThrottleInterval</key>
   <integer>5</integer>
-  <key>Nice</key>
-  <integer>10</integer>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>/var/log/hostpulse-agent.log</string>
   <key>StandardErrorPath</key>

@@ -409,6 +409,7 @@ fi
 
 OUT=$(cat "$MACOS_PLIST")
 has "macos root plist name m1" "<string>m1</string>"
+has "macos root plist normal priority" "<string>Interactive</string>"
 
 OUT=$(find "${T}/m1" -name '*.new')
 if [[ -z "$OUT" ]]; then
